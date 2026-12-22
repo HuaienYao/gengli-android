@@ -55,7 +55,7 @@ data class DayEntry(
     val start: String, val end: String, val systemCode: String, val systemLabel: String,
     val deduction: Double, val actualStart: String, val actualEnd: String, val otMinutes: Int,
     val note: String, val holidayName: String, val holidayMandatory: Boolean, val holidayKind: String,
-    val compEarn: Double, val compReason: String, val compAutoEarn: Double,
+    val compEarn: Double, val compReason: String, val compAutoEarn: Double, val compAutoReason: String,
     val compOverride: Double?, val custom: Boolean, val customLabel: String,
     val customStart: String, val customEnd: String, val customBreak: Int
 ) {
@@ -78,7 +78,7 @@ data class DayEntry(
             j.s("systemCode"), j.s("systemLabel"), j.d("deduction", 1.0),
             j.s("actualStart"), j.s("actualEnd"), j.i("otMinutes"), j.s("note"),
             j.s("holidayName"), j.b("holidayMandatory"), j.s("holidayKind"),
-            j.d("compEarn"), j.s("compReason"), j.d("compAutoEarn"),
+            j.d("compEarn"), j.s("compReason"), j.d("compAutoEarn"), j.s("compAutoReason"),
             if (j.has("compOverride") && !j.get("compOverride").isJsonNull) j.d("compOverride") else null,
             j.b("custom"), j.s("customLabel"), j.s("customStart"), j.s("customEnd"), j.i("customBreak")
         )
