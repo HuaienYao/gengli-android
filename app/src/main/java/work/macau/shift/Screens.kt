@@ -229,7 +229,8 @@ fun MenuSheet(st: AppState, close: () -> Unit, toast: (String) -> Unit) {
         Text("更曆 Shift Calendar", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = t.text)
         Text(Store.username, color = t.muted, fontSize = 13.sp)
         Spacer(Modifier.height(14.dp))
-        fun group(title: String) {
+        @Composable
+    fun group(title: String) {
             Text(title, color = t.muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
         }
         @Composable
