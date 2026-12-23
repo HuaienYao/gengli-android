@@ -300,11 +300,15 @@ object Api {
     }
 
     /** 寫操作：離線入隊列 */
-    suspend fun write(method: String, path: String, body: JsonObject? = null): Boolean {
+    suspend fun write(method: String, path: String, body: JsonObject? = null): Boolean =
+        writeResult(method, path, body) != null
+
+    /** 寫操作並回傳服務器響應（單日校準用）；離線入隊列返回 null，服務器錯誤拋 ApiException */
+    suspend fun writeResult(method: String, path: String, body: JsonObject? = null): JsonObject? {
         return try {
-            call(method, path, body); true
+            call(method, path, body)
         } catch (e: OfflineException) {
-            Store.queueAdd(method, path, body?.toString()); false
+            Store.queueAdd(method, path, body?.toString()); null
         }
     }
 

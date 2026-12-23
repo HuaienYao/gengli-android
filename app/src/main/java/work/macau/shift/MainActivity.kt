@@ -8,8 +8,19 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +36,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,7 +44,10 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +56,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.YearMonth
@@ -95,6 +114,37 @@ class AppState {
     var brushClear by mutableStateOf(false)
     // 本次批量會話首次觸碰日期的原值快照（date->prev JSON），取消本次批量時恢復
     val brushUndo = mutableMapOf<String, JsonObject>()
+    val brushUndoLocal = mutableMapOf<String, DayEntry?>() // 同上本地物件，取消時樂觀恢復
+    // 今日/明日卡數據（可能不在瀏覽月），樂觀更新同步維護
+    var spotDays by mutableStateOf<Map<String, DayEntry>>(emptyMap())
+    // 後台同步 scope：面板關閉/頁面切換不取消（樂觀更新的請求必須跑完）
+    val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var warnGen = 0
+
+    /** 樂觀套用單日（null=清除）：本月/上下月/今日卡三處同步 */
+    fun applyDay(date: String, e: DayEntry?) {
+        val d = runCatching { LocalDate.parse(date) }.getOrNull() ?: return
+        if (YearMonth.from(d) == month) days = if (e == null) days - date else days + (date to e)
+        else adjacentDays = if (e == null) adjacentDays - date else adjacentDays + (date to e)
+        val today = todayMacau()
+        if (d == today || d == today.plusDays(1))
+            spotDays = if (e == null) spotDays - date else spotDays + (date to e)
+    }
+    fun snapshotDay(date: String): Triple<DayEntry?, DayEntry?, DayEntry?> =
+        Triple(days[date], adjacentDays[date], spotDays[date])
+    fun restoreDay(date: String, snap: Triple<DayEntry?, DayEntry?, DayEntry?>) {
+        days = if (snap.first == null) days - date else days + (date to snap.first!!)
+        adjacentDays = if (snap.second == null) adjacentDays - date else adjacentDays + (date to snap.second!!)
+        spotDays = if (snap.third == null) spotDays - date else spotDays + (date to snap.third!!)
+    }
+    /** 警告條防抖後台刷新（連續刷子只發最後一次） */
+    fun scheduleWarnings() {
+        val gen = ++warnGen; val m = month
+        ioScope.launch {
+            delay(500)
+            if (gen == warnGen) runCatching { warnings = Api.getCached("/api/warnings?month=$m").first }
+        }
+    }
     val scale: Float get() = when (displaySize) { "small" -> 0.9f; "large" -> 1.12f; else -> 1f }
     val settings: JsonObject get() = me?.o("settings") ?: JsonObject()
 }
@@ -127,6 +177,11 @@ fun AppRoot() {
             st.adjacentDays = adjDays
             st.adjacentHolidays = adjHolidays
             st.offline = cached
+            val today = todayMacau()
+            st.spotDays = listOf(today, today.plusDays(1)).mapNotNull { d ->
+                (st.days[d.toString()] ?: adjDays[d.toString()]
+                    ?: runCatching { cachedDay(d) }.getOrNull())?.let { d.toString() to it }
+            }.toMap()
         }
         runCatching { st.warnings = Api.getCached("/api/warnings?month=$m").first }
     }
@@ -173,13 +228,26 @@ fun AppRoot() {
           Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             if (!st.loggedIn) {
                 LoginScreen(onDone = { st.loggedIn = true })
-            } else when (st.screen) {
-                Screen.HOME -> HomeScreen(st,
-                    onMonth = { m -> st.month = m; scope.launch { runCatching { loadMonth(m) } } },
-                    onReload = { scope.launch { loadAll() } },
-                    toast = ::toast)
-                else -> SubScreen(st, onBack = { st.screen = Screen.HOME },
-                    onReload = { scope.launch { loadAll() } }, toast = ::toast)
+            } else {
+                // 返回手勢/鍵：子頁回日曆（配合下方過渡動畫）
+                BackHandler(enabled = st.screen != Screen.HOME) { st.screen = Screen.HOME }
+                AnimatedContent(
+                    targetState = st.screen, label = "screen",
+                    transitionSpec = {
+                        val forward = targetState != Screen.HOME
+                        (slideInHorizontally(tween(260)) { if (forward) it / 4 else -it / 4 } + fadeIn(tween(260)))
+                            .togetherWith(slideOutHorizontally(tween(260)) { if (forward) -it / 4 else it / 4 } + fadeOut(tween(200)))
+                    }
+                ) { screen ->
+                    when (screen) {
+                        Screen.HOME -> HomeScreen(st,
+                            onMonth = { m -> st.month = m; scope.launch { runCatching { loadMonth(m) } } },
+                            onReload = { scope.launch { loadAll() } },
+                            toast = ::toast)
+                        else -> SubScreen(st, onBack = { st.screen = Screen.HOME },
+                            onReload = { scope.launch { loadAll() } }, toast = ::toast)
+                    }
+                }
             }
           }
         }
@@ -265,6 +333,114 @@ fun LoginScreen(onDone: () -> Unit) {
 val WEEK = listOf("日", "一", "二", "三", "四", "五", "六")
 val SYSTEM_TYPES = listOf("RDO" to "RDO", "AL" to "AL", "SL" to "SL", "COMP" to "補假", "PH" to "公假")
 
+// ---------- 樂觀更新（點選即顯示，後台同步，失敗回滾） ----------
+// 舊流程：寫入 → loadAll 全量重拉（me/shifts/home/本月+上下月/警告/預載，
+// 十餘個請求串行）後日曆才更新。現：本地立即套用，寫入接口回傳單日
+// 權威數據+首頁餘額校準，警告條防抖後台刷新。
+fun calcOTLocal(start: String, end: String, actualStart: String, actualEnd: String, minMinutes: Int): Int {
+    fun mins(t: String): Int? {
+        val parts = t.split(":"); if (parts.size != 2) return null
+        val h = parts[0].toIntOrNull() ?: return null
+        val m = parts[1].toIntOrNull() ?: return null
+        return h * 60 + m
+    }
+    val st = mins(start) ?: return 0
+    var en = mins(end) ?: return 0
+    if (en <= st) en += 1440
+    var ot = 0
+    mins(actualStart)?.let { var a = it; if (a > st + 720) a -= 1440; ot += maxOf(0, st - a) }
+    mins(actualEnd)?.let { var a = it; if (a < st - 720) a += 1440; if (a <= st) a += 1440; ot += maxOf(0, a - en) }
+    return if (ot >= minMinutes) ot else 0
+}
+
+/** 由選擇構造樂觀 DayEntry（保留假期字段，OT/補假本地估算，服務器回傳後校準） */
+fun buildOptimisticDay(
+    st: AppState, date: LocalDate, prev: DayEntry?,
+    shift: Shift? = null, systemCode: String? = null,
+    customStart: String = "", customEnd: String = "", customLabel: String = "",
+    note: String = prev?.note ?: "", deduction: Double = prev?.deduction ?: 1.0,
+    actualStart: String = "", actualEnd: String = "",
+    compOverride: Double? = prev?.compOverride, compEarn: Double = prev?.compEarn ?: 0.0
+): DayEntry {
+    val minOT = st.settings.i("otMinMinutes", 30)
+    val base = DayEntry(
+        date = date.toString(), shiftId = null, shiftLabel = "", shiftKind = "",
+        start = "", end = "", systemCode = "", systemLabel = "",
+        deduction = deduction, actualStart = actualStart, actualEnd = actualEnd,
+        otMinutes = 0, note = note,
+        holidayName = prev?.holidayName ?: "", holidayMandatory = prev?.holidayMandatory ?: false,
+        holidayKind = prev?.holidayKind ?: "",
+        compEarn = compEarn, compReason = prev?.compReason ?: "",
+        compAutoEarn = prev?.compAutoEarn ?: 0.0, compAutoReason = prev?.compAutoReason ?: "",
+        compOverride = compOverride, custom = false, customLabel = "",
+        customStart = "", customEnd = "", customBreak = 0
+    )
+    return when {
+        customStart.isNotEmpty() && customEnd.isNotEmpty() -> base.copy(
+            shiftLabel = customLabel, start = customStart, end = customEnd,
+            custom = true, customLabel = customLabel, customStart = customStart, customEnd = customEnd,
+            otMinutes = calcOTLocal(customStart, customEnd, actualStart, actualEnd, minOT))
+        shift != null -> {
+            val leave = shift.kind == "leave"
+            base.copy(
+                shiftId = shift.id, shiftLabel = shift.label, shiftKind = shift.kind,
+                start = shift.start, end = shift.end,
+                actualStart = if (leave) "" else actualStart,
+                actualEnd = if (leave) "" else actualEnd,
+                otMinutes = if (leave) 0 else calcOTLocal(shift.start, shift.end, actualStart, actualEnd, minOT),
+                compEarn = if (leave) 0.0 else compEarn)
+        }
+        else -> base.copy(
+            systemCode = systemCode ?: "",
+            systemLabel = SYSTEM_TYPES.firstOrNull { it.first == systemCode }?.second ?: (systemCode ?: ""),
+            actualStart = "", actualEnd = "",
+            compEarn = if (systemCode == "RDO") compEarn else 0.0)
+    }
+}
+
+/** 批量撤銷快照 JSON（本地構造，形狀同後端 rosterSnapshot） */
+fun localSnapshotJson(date: String, e: DayEntry?): JsonObject = JsonObject().apply {
+    addProperty("date", date); addProperty("exists", e != null)
+    if (e?.shiftId != null) addProperty("shiftId", e.shiftId) else add("shiftId", com.google.gson.JsonNull.INSTANCE)
+    addProperty("systemCode", e?.systemCode ?: "")
+    add("originalShiftId", com.google.gson.JsonNull.INSTANCE)
+    addProperty("deduction", e?.deduction ?: 1.0)
+    addProperty("actualStart", e?.actualStart ?: ""); addProperty("actualEnd", e?.actualEnd ?: "")
+    addProperty("otMinutes", e?.otMinutes ?: 0); addProperty("note", e?.note ?: "")
+    addProperty("originalSystemCode", ""); addProperty("compWeekendClaim", 0)
+    addProperty("customLabel", e?.customLabel ?: ""); addProperty("customStart", e?.customStart ?: "")
+    addProperty("customEnd", e?.customEnd ?: ""); addProperty("customBreak", e?.customBreak ?: 0)
+    if (e?.compOverride != null) addProperty("compOverride", e.compOverride)
+    else add("compOverride", com.google.gson.JsonNull.INSTANCE)
+}
+
+/** 樂觀套用 + 後台同步：成功以服務器單日數據校準，離線入隊列保留顯示，失敗回滾 */
+fun syncDayOptimistic(
+    st: AppState, date: LocalDate, optimistic: DayEntry?,
+    method: String, path: String, body: JsonObject?,
+    toast: (String) -> Unit, onDone: (Boolean) -> Unit = {}
+) {
+    val snap = st.snapshotDay(date.toString())
+    st.applyDay(date.toString(), optimistic)
+    st.ioScope.launch {
+        try {
+            val r = Api.writeResult(method, path, body)
+            if (r == null) { onDone(false); return@launch } // 離線已入隊列
+            if (r.has("day")) {
+                val day = if (r.get("day").isJsonNull) null
+                    else runCatching { DayEntry.from(r.o("day")) }.getOrNull()
+                st.applyDay(date.toString(), day)
+            }
+            if (r.has("home") && r.get("home").isJsonObject) st.home = r.o("home")
+            st.scheduleWarnings()
+            onDone(true)
+        } catch (e: Exception) {
+            st.restoreDay(date.toString(), snap)
+            toast("保存失敗，已恢復：${e.message ?: "網絡錯誤"}")
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit, toast: (String) -> Unit) {
@@ -275,11 +451,20 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
     var pickerOpen by remember { mutableStateOf(false) }
     val today = todayMacau()
 
-    suspend fun afterWrite(online: Boolean) {
+    val haptic = LocalHapticFeedback.current
+    fun afterWrite(online: Boolean) {
+        // 樂觀更新後只做輕量刷新（警告條防抖），不再全量重拉
         if (!online) toast("已離線保存，聯網後自動同步")
-        onReload()
+        st.scheduleWarnings()
     }
     fun brushTap(date: LocalDate) {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val prev = st.days[date.toString()]
+        if (date.toString() !in st.brushUndo) {
+            st.brushUndo[date.toString()] = localSnapshotJson(date.toString(), prev)
+            st.brushUndoLocal[date.toString()] = prev
+        }
+        st.brushCount++
         val body = JsonObject().apply {
             add("dates", JsonArray().apply { add(date.toString()) })
             if (st.brushClear) addProperty("clear", true)
@@ -288,37 +473,64 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
                 st.brushSystem?.let { addProperty("systemCode", it) }
             }
         }
-        scope.launch {
+        val optimistic = if (st.brushClear) null
+            else buildOptimisticDay(st, date, prev, shift = st.brushShift, systemCode = st.brushSystem,
+                compOverride = null)
+        // batch 接口回傳 days 陣列而非 day，單獨校準
+        val snap = st.snapshotDay(date.toString())
+        st.applyDay(date.toString(), optimistic)
+        st.ioScope.launch {
             try {
-                val r = Api.call("POST", "/api/roster/batch", body)
-                val prev = r.a("prev").objects().firstOrNull()
-                if (prev != null && date.toString() !in st.brushUndo)
-                    st.brushUndo[date.toString()] = prev
-                st.brushCount++; afterWrite(true)
-            } catch (e: OfflineException) {
-                Api.write("POST", "/api/roster/batch", body) // 入離線隊列（撤銷需聯網）
-                st.brushCount++; afterWrite(false)
-            } catch (e: Exception) { toast(e.message ?: "批量失敗") }
+                val r = Api.writeResult("POST", "/api/roster/batch", body)
+                if (r == null) { afterWrite(false); return@launch }
+                val dayJson = r.a("days").firstOrNull()
+                if (dayJson != null) st.applyDay(date.toString(),
+                    if (dayJson.isJsonNull) null
+                    else runCatching { DayEntry.from(dayJson.asJsonObject) }.getOrNull())
+                if (r.has("home") && r.get("home").isJsonObject) st.home = r.o("home")
+                afterWrite(true)
+            } catch (e: Exception) {
+                st.restoreDay(date.toString(), snap)
+                st.brushCount = maxOf(0, st.brushCount - 1)
+                toast("批量失敗，已恢復：${e.message ?: "網絡錯誤"}")
+            }
         }
     }
     fun cancelBrush() {
         val rows = st.brushUndo.values.toList()
-        st.brushMode = false; st.brushCount = 0; st.brushUndo.clear()
+        val local = st.brushUndoLocal.toMap()
+        // 樂觀恢復整批原值，後台同步
+        local.forEach { (date, e) -> st.applyDay(date, e) }
+        st.brushMode = false; st.brushCount = 0; st.brushUndo.clear(); st.brushUndoLocal.clear()
         if (rows.isEmpty()) { toast("已取消本次批量"); return }
-        scope.launch {
+        st.ioScope.launch {
             try {
                 val body = JsonObject().apply {
                     add("rows", JsonArray().apply { rows.forEach { add(it) } })
                 }
-                Api.call("POST", "/api/roster/restore-days", body)
+                val r = Api.call("POST", "/api/roster/restore-days", body)
+                val daysArr = r.a("days")
+                rows.forEachIndexed { i, row ->
+                    val dj = if (i < daysArr.size()) daysArr.get(i) else null
+                    if (dj != null) st.applyDay(row.s("date"),
+                        if (dj.isJsonNull) null
+                        else runCatching { DayEntry.from(dj.asJsonObject) }.getOrNull())
+                }
+                if (r.has("home") && r.get("home").isJsonObject) st.home = r.o("home")
+                st.scheduleWarnings()
                 toast("已取消本次批量，恢復 ${rows.size} 天原值")
-                onReload()
-            } catch (e: Exception) { toast("恢復失敗：${e.message ?: "網絡錯誤"}") }
+            } catch (e: Exception) {
+                toast("恢復失敗：${e.message ?: "網絡錯誤"}"); onReload()
+            }
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+    BackHandler(enabled = st.brushMode) {
+        st.brushMode = false; st.brushCount = 0; st.brushUndo.clear(); st.brushUndoLocal.clear()
+    }
+    PullToRefreshBox(isRefreshing = st.loading, onRefresh = onReload,
+        modifier = Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
             item {
                 Spacer(Modifier.height(10.dp))
                 TodayCard(st)
@@ -338,7 +550,7 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
                     IconButton(onClick = { onMonth(st.month.minusMonths(1)) }) { Text("‹", fontSize = 26.sp, color = t.text) }
                     IconButton(onClick = { onMonth(st.month.plusMonths(1)) }) { Text("›", fontSize = 26.sp, color = t.text) }
                     IconButton(onClick = {
-                        st.brushMode = !st.brushMode; st.brushCount = 0; st.brushUndo.clear()
+                        st.brushMode = !st.brushMode; st.brushCount = 0; st.brushUndo.clear(); st.brushUndoLocal.clear()
                         if (st.brushMode && !st.brushClear && st.brushShift == null && st.brushSystem == null)
                             st.brushShift = st.shifts.firstOrNull { it.kind == "work" }
                     }) { Icon(if (st.brushMode) Icons.Default.Check else Icons.Default.Add, "批量排班", tint = t.text) }
@@ -346,7 +558,8 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
                 }
                 if (st.brushMode) BrushBar(st,
                     onDone = {
-                        st.brushMode = false; st.brushUndo.clear()
+                        st.brushMode = false; st.brushUndo.clear(); st.brushUndoLocal.clear()
+                        st.scheduleWarnings()
                         toast("批量排班完成，共處理 ${st.brushCount} 天"); st.brushCount = 0
                     },
                     onCancel = { cancelBrush() })
@@ -358,8 +571,36 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                CalendarGrid(st) { date ->
-                    if (st.brushMode) brushTap(date) else sheetDate = date
+                if (st.loading && st.days.isEmpty() && st.me == null) {
+                    CalendarSkeleton(st)
+                } else {
+                    // 左右滑動切月 + 月份滑動過渡
+                    var dragX by remember { mutableStateOf(0f) }
+                    AnimatedContent(
+                        targetState = st.month, label = "month",
+                        transitionSpec = {
+                            val forward = targetState > initialState
+                            (slideInHorizontally(tween(280)) { if (forward) it else -it } + fadeIn(tween(280)))
+                                .togetherWith(slideOutHorizontally(tween(280)) { if (forward) -it else it } + fadeOut(tween(200)))
+                        },
+                        modifier = Modifier.pointerInput(st.month) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = {
+                                    when {
+                                        dragX < -90f -> { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onMonth(st.month.plusMonths(1)) }
+                                        dragX > 90f -> { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onMonth(st.month.minusMonths(1)) }
+                                    }
+                                    dragX = 0f
+                                },
+                                onDragCancel = { dragX = 0f }
+                            ) { _, amount -> dragX += amount }
+                        }
+                    ) { _ ->
+                        CalendarGrid(st) { date ->
+                            if (st.brushMode) brushTap(date)
+                            else { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); sheetDate = date }
+                        }
+                    }
                 }
                 // 提醒條（日曆下方）
                 val lines = st.warnings?.a("lines")?.strings() ?: emptyList()
@@ -395,7 +636,8 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
     }
 
     if (menuOpen) {
-        ModalBottomSheet(onDismissRequest = { menuOpen = false }) {
+        ModalBottomSheet(onDismissRequest = { menuOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)) {
             MenuSheet(st, close = { menuOpen = false }, toast = toast)
         }
     }
@@ -403,8 +645,9 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
         MonthPicker(st.month, onPick = { onMonth(it); pickerOpen = false }, onDismiss = { pickerOpen = false })
     }
     sheetDate?.let { date ->
-        ModalBottomSheet(onDismissRequest = { sheetDate = null }) {
-            DaySheet(st, date, close = { sheetDate = null }, afterWrite = { on -> scope.launch { afterWrite(on) } }, toast = toast)
+        ModalBottomSheet(onDismissRequest = { sheetDate = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)) {
+            DaySheet(st, date, close = { sheetDate = null }, afterWrite = { on -> afterWrite(on) }, toast = toast)
         }
     }
 }
@@ -414,8 +657,10 @@ fun TodayCard(st: AppState) {
     val t = LocalTheme.current
     val today = todayMacau()
     // 今日/明日可能不在當前瀏覽月，用緩存
-    val todayEntry = st.days[today.toString()] ?: runCatching { cachedDay(today) }.getOrNull()
-    val tomorrowEntry = st.days[today.plusDays(1).toString()]
+    val todayEntry = st.spotDays[today.toString()] ?: st.days[today.toString()]
+        ?: runCatching { cachedDay(today) }.getOrNull()
+    val tomorrowEntry = st.spotDays[today.plusDays(1).toString()]
+        ?: st.days[today.plusDays(1).toString()]
         ?: runCatching { cachedDay(today.plusDays(1)) }.getOrNull()
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
@@ -576,21 +821,31 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
             Text(WEEK[date.dayOfWeek.value % 7], fontSize = 9.sp, color = t.muted.copy(alpha = 0.55f))
         }
         Spacer(Modifier.height(5.dp))
-        if (e != null && e.displayLabel.isNotEmpty()) {
-            val label = e.displayLabel
-            val fs = when {
-                label.length <= 4 -> 15f
-                label.length <= 5 -> 13.5f
-                label.length <= 7 -> 11.5f
-                else -> 10f
-            } * st.scale
-            Box(
-                Modifier.fillMaxWidth().height((30 * st.scale).dp).clip(RoundedCornerShape(99.dp))
-                    .background(if (e.isWork) WORK_GREEN else LEAVE_RED),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(label, color = Color.White, fontSize = fs.sp, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Clip)
+        // 班次標籤淡入+微縮放（樂觀更新即時出現不閃爍）
+        AnimatedContent(
+            targetState = e?.displayLabel ?: "", label = "pill",
+            transitionSpec = {
+                (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.85f))
+                    .togetherWith(fadeOut(tween(100)))
+            }
+        ) { label ->
+            if (label.isNotEmpty() && e != null) {
+                val fs = when {
+                    label.length <= 4 -> 15f
+                    label.length <= 5 -> 13.5f
+                    label.length <= 7 -> 11.5f
+                    else -> 10f
+                } * st.scale
+                Box(
+                    Modifier.fillMaxWidth().height((30 * st.scale).dp).clip(RoundedCornerShape(99.dp))
+                        .background(if (e.isWork) WORK_GREEN else LEAVE_RED),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(label, color = Color.White, fontSize = fs.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Clip)
+                }
+            } else {
+                Spacer(Modifier.height((30 * st.scale).dp))
             }
         }
         // 小字：OT/補假、公假名、備註
@@ -615,6 +870,24 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
             } * st.scale
             Text(e.note, color = t.muted, fontSize = nfs.sp, maxLines = 2,
                 lineHeight = (nfs + 1.5f).sp, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+fun CalendarSkeleton(st: AppState) {
+    // 首次加載骨架屏（呼吸淡入淡出），避免白屏跳變
+    var on by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { while (true) { on = !on; delay(650) } }
+    val alpha by animateFloatAsState(if (on) 0.35f else 0.7f, tween(650), label = "skeleton")
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        repeat(5) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                repeat(7) {
+                    Box(Modifier.weight(1f).height((96 * st.scale).dp).alpha(alpha)
+                        .clip(RoundedCornerShape(10.dp)).background(LocalTheme.current.border))
+                }
+            }
         }
     }
 }

@@ -90,31 +90,40 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
     var busy by remember { mutableStateOf(false) }
 
     fun putDay(shiftId: Long?, systemCode: String?, custom: Boolean = false) {
-        busy = true
-        scope.launch {
-            val body = JsonObject().apply {
-                addProperty("date", date.toString())
-                addProperty("deduction", deduction)
-                addProperty("note", note)
-                if (actualStart.isNotEmpty()) addProperty("actualStart", actualStart)
-                if (actualEnd.isNotEmpty()) addProperty("actualEnd", actualEnd)
-                if (compManual) addProperty("compOverride", compVal)
-                when {
-                    custom -> {
-                        addProperty("customStart", tempStart); addProperty("customEnd", tempEnd)
-                        addProperty("customLabel", tempLabel.ifEmpty {
-                            fun trim(s: String) = s.removePrefix("0").removeSuffix(":00")
-                            "${trim(tempStart)}-${trim(tempEnd)}"
-                        })
-                        addProperty("customBreak", 0)
-                    }
-                    shiftId != null -> addProperty("shiftId", shiftId)
-                    systemCode != null -> addProperty("systemCode", systemCode)
+        // 樂觀更新：立即關面板+日曆即時顯示，後台同步，失敗回滾
+        val body = JsonObject().apply {
+            addProperty("date", date.toString())
+            addProperty("deduction", deduction)
+            addProperty("note", note)
+            val isWorkPick = custom || st.shifts.firstOrNull { it.id == shiftId }?.kind == "work"
+            if (isWorkPick && actualStart.isNotEmpty()) addProperty("actualStart", actualStart)
+            if (isWorkPick && actualEnd.isNotEmpty()) addProperty("actualEnd", actualEnd)
+            if (compManual) addProperty("compOverride", compVal)
+            else addProperty("compOverrideClear", true)
+            when {
+                custom -> {
+                    addProperty("customStart", tempStart); addProperty("customEnd", tempEnd)
+                    addProperty("customLabel", tempLabel.ifEmpty {
+                        fun trim(s: String) = s.removePrefix("0").removeSuffix(":00")
+                        "${trim(tempStart)}-${trim(tempEnd)}"
+                    })
+                    addProperty("customBreak", 0)
                 }
+                shiftId != null -> addProperty("shiftId", shiftId)
+                systemCode != null -> addProperty("systemCode", systemCode)
             }
-            val on = Api.write("PUT", "/api/roster/day", body)
-            busy = false; close(); afterWrite(on)
         }
+        val shift = st.shifts.firstOrNull { it.id == shiftId }
+        val optimistic = buildOptimisticDay(
+            st, date, e, shift = shift, systemCode = systemCode,
+            customStart = if (custom) tempStart else "", customEnd = if (custom) tempEnd else "",
+            customLabel = if (custom) body.s("customLabel") else "",
+            note = note, deduction = deduction,
+            actualStart = actualStart, actualEnd = actualEnd,
+            compOverride = if (compManual) compVal else null,
+            compEarn = if (compManual) compVal else (e?.compAutoEarn ?: 0.0))
+        close()
+        syncDayOptimistic(st, date, optimistic, "PUT", "/api/roster/day", body, toast, afterWrite)
     }
 
     Column(Modifier.padding(horizontal = 18.dp).verticalScroll(rememberScrollState())) {
@@ -210,29 +219,30 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
         Spacer(Modifier.height(14.dp))
         Button(onClick = {
             if (e == null || e.displayLabel.isEmpty()) { toast("先選班次或類型，再保存調整"); return@Button }
-            busy = true
-            scope.launch {
-                val body = JsonObject().apply {
-                    addProperty("date", date.toString())
-                    addProperty("actualStart", actualStart); addProperty("actualEnd", actualEnd)
-                    addProperty("deduction", deduction); addProperty("note", note)
-                    if (compManual) addProperty("compOverride", compVal)
-                    else addProperty("compOverrideClear", true)
-                }
-                val on = Api.write("PATCH", "/api/roster/day/adjust", body)
-                busy = false; close(); afterWrite(on)
+            val body = JsonObject().apply {
+                addProperty("date", date.toString())
+                addProperty("actualStart", actualStart); addProperty("actualEnd", actualEnd)
+                addProperty("deduction", deduction); addProperty("note", note)
+                if (compManual) addProperty("compOverride", compVal)
+                else addProperty("compOverrideClear", true)
             }
+            val optimistic = e?.copy(
+                actualStart = actualStart, actualEnd = actualEnd,
+                deduction = deduction, note = note,
+                compOverride = if (compManual) compVal else null,
+                compEarn = if (compManual) compVal else e.compAutoEarn,
+                otMinutes = if (e.isWork) calcOTLocal(e.effStart, e.effEnd, actualStart, actualEnd,
+                    st.settings.i("otMinMinutes", 30)) else 0)
+            close()
+            syncDayOptimistic(st, date, optimistic, "PATCH", "/api/roster/day/adjust", body, toast, afterWrite)
         }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(12.dp)) {
             Text("保存調整（補假 · 實際時間 · 扣減 · 備註）")
         }
         if (e != null) {
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = {
-                busy = true
-                scope.launch {
-                    val on = Api.write("DELETE", "/api/roster/day?date=$date")
-                    busy = false; close(); afterWrite(on)
-                }
+                close()
+                syncDayOptimistic(st, date, null, "DELETE", "/api/roster/day?date=$date", null, toast, afterWrite)
             }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = LEAVE_RED)) {
                 Text("清除這一天（含備註）")
