@@ -119,6 +119,14 @@ class AppState {
     var spotDays by mutableStateOf<Map<String, DayEntry>>(emptyMap())
     // 後台同步 scope：面板關閉/頁面切換不取消（樂觀更新的請求必須跑完）
     val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // 底部提示條（已填入/已清除這一天 + 撤銷），與網站 toast 一致
+    var snack by mutableStateOf<Pair<String, (() -> Unit)?>?>(null)
+    private var snackGen = 0
+    fun showSnack(msg: String, undo: (() -> Unit)? = null) {
+        val gen = ++snackGen
+        snack = msg to undo
+        ioScope.launch { delay(6500); if (gen == snackGen) snack = null }
+    }
     private var warnGen = 0
 
     /** 樂觀套用單日（null=清除）：本月/上下月/今日卡三處同步 */
@@ -249,6 +257,28 @@ fun AppRoot() {
                     }
                 }
             }
+            // 底部提示條：✓ 已填入這一天 [撤銷]
+            st.snack?.let { (msg, undo) ->
+                Row(
+                    Modifier.align(Alignment.BottomCenter)
+                        .padding(horizontal = 18.dp, vertical = 26.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF14532D))
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(msg, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    if (undo != null) {
+                        Spacer(Modifier.width(14.dp))
+                        Text("撤銷", color = Color(0xFFA7F3D0), fontWeight = FontWeight.Black,
+                            fontSize = 14.sp,
+                            modifier = Modifier.clip(RoundedCornerShape(99.dp))
+                                .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(99.dp))
+                                .clickable { st.snack = null; undo() }
+                                .padding(horizontal = 14.dp, vertical = 6.dp))
+                    }
+                }
+            }
           }
         }
     }
@@ -267,6 +297,7 @@ fun LoginScreen(onDone: () -> Unit) {
     var regOpen by remember { mutableStateOf<Boolean?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
+    var serverOpen by remember { mutableStateOf(false) } // 服務器地址默認隱藏，底部小字展開
     LaunchedEffect(server) {
         regOpen = runCatching {
             Store.server = server
@@ -280,9 +311,14 @@ fun LoginScreen(onDone: () -> Unit) {
         Text("更曆", fontSize = 52.sp, fontWeight = FontWeight.Bold, color = t.accent)
         Text("Shift Calendar", color = t.muted, fontSize = 15.sp)
         Spacer(Modifier.height(36.dp))
-        OutlinedTextField(server, { server = it }, label = { Text("服務器地址") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-        Spacer(Modifier.height(10.dp))
+        if (serverOpen) {
+            OutlinedTextField(server, { server = it }, label = { Text("服務器地址") },
+                modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Text("默認 https://shift.macau.work，一般不用改",
+                color = t.muted, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 6.dp))
+            Spacer(Modifier.height(10.dp))
+        }
         OutlinedTextField(username, { username = it }, label = { Text("用戶名") },
             modifier = Modifier.fillMaxWidth(), singleLine = true)
         if (isRegister) {
@@ -327,6 +363,10 @@ fun LoginScreen(onDone: () -> Unit) {
         } else if (regOpen == false) {
             Text("註冊已關閉（管理員設定）", color = t.muted, fontSize = 12.sp)
         }
+        Spacer(Modifier.height(28.dp))
+        Text(if (serverOpen) "收起服務器設置" else "服務器設置",
+            color = t.muted, fontSize = 12.sp,
+            modifier = Modifier.clickable { serverOpen = !serverOpen }.padding(8.dp))
     }
 }
 
@@ -418,8 +458,10 @@ fun localSnapshotJson(date: String, e: DayEntry?): JsonObject = JsonObject().app
 fun syncDayOptimistic(
     st: AppState, date: LocalDate, optimistic: DayEntry?,
     method: String, path: String, body: JsonObject?,
-    toast: (String) -> Unit, onDone: (Boolean) -> Unit = {}
+    toast: (String) -> Unit, onDone: (Boolean) -> Unit = {},
+    successMsg: String = ""
 ) {
+    val prevEntry = st.days[date.toString()]
     val snap = st.snapshotDay(date.toString())
     st.applyDay(date.toString(), optimistic)
     st.ioScope.launch {
@@ -433,6 +475,29 @@ fun syncDayOptimistic(
             }
             if (r.has("home") && r.get("home").isJsonObject) st.home = r.o("home")
             st.scheduleWarnings()
+            if (successMsg.isNotEmpty()) st.showSnack(successMsg) {
+                // 撤銷：恢復改前原值（含清除操作）
+                st.applyDay(date.toString(), prevEntry)
+                st.ioScope.launch {
+                    try {
+                        val rb = JsonObject().apply {
+                            add("rows", JsonArray().apply {
+                                add(localSnapshotJson(date.toString(), prevEntry))
+                            })
+                        }
+                        val rr = Api.call("POST", "/api/roster/restore-days", rb)
+                        val dj = rr.a("days").firstOrNull()
+                        if (dj != null) st.applyDay(date.toString(),
+                            if (dj.isJsonNull) null
+                            else runCatching { DayEntry.from(dj.asJsonObject) }.getOrNull())
+                        if (rr.has("home") && rr.get("home").isJsonObject) st.home = rr.o("home")
+                        st.scheduleWarnings()
+                        st.showSnack("✓ 已撤銷")
+                    } catch (e: Exception) {
+                        toast("撤銷失敗：${e.message ?: "網絡錯誤"}")
+                    }
+                }
+            }
             onDone(true)
         } catch (e: Exception) {
             st.restoreDay(date.toString(), snap)

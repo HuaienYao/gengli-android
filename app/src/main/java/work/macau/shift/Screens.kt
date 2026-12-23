@@ -123,7 +123,8 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
             compOverride = if (compManual) compVal else null,
             compEarn = if (compManual) compVal else (e?.compAutoEarn ?: 0.0))
         close()
-        syncDayOptimistic(st, date, optimistic, "PUT", "/api/roster/day", body, toast, afterWrite)
+        syncDayOptimistic(st, date, optimistic, "PUT", "/api/roster/day", body, toast, afterWrite,
+            successMsg = if (custom) "✓ 臨時班次已保存" else "✓ 已填入這一天")
     }
 
     Column(Modifier.padding(horizontal = 18.dp).verticalScroll(rememberScrollState())) {
@@ -234,7 +235,8 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
                 otMinutes = if (e.isWork) calcOTLocal(e.effStart, e.effEnd, actualStart, actualEnd,
                     st.settings.i("otMinMinutes", 30)) else 0)
             close()
-            syncDayOptimistic(st, date, optimistic, "PATCH", "/api/roster/day/adjust", body, toast, afterWrite)
+            syncDayOptimistic(st, date, optimistic, "PATCH", "/api/roster/day/adjust", body, toast, afterWrite,
+                successMsg = "✓ 已保存")
         }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(12.dp)) {
             Text("保存調整（補假 · 實際時間 · 扣減 · 備註）")
         }
@@ -242,7 +244,8 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = {
                 close()
-                syncDayOptimistic(st, date, null, "DELETE", "/api/roster/day?date=$date", null, toast, afterWrite)
+                syncDayOptimistic(st, date, null, "DELETE", "/api/roster/day?date=$date", null, toast, afterWrite,
+                    successMsg = "✓ 已清除這一天")
             }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = LEAVE_RED)) {
                 Text("清除這一天（含備註）")
@@ -1207,23 +1210,35 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
     var status by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var rows by remember { mutableStateOf<List<ImportRow>>(emptyList()) }
+    var mode by remember { mutableStateOf("local") } // local=手機離線識別 / ai=服務器AI
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        busy = true; error = ""; status = "識別中…（約需十幾秒）"
+        busy = true; error = ""
+        status = if (mode == "local") "本地識別中…（圖片不離開手機）" else "AI 識別中…（約需十幾秒）"
         scope.launch {
             try {
-                val (b64, mime) = readImageBase64(ctx, uri)
-                val r = Api.call("POST", "/api/import/screenshot", JsonObject().apply {
-                    addProperty("imageBase64", b64); addProperty("mime", mime)
-                    addProperty("month", st.month.toString())
-                }, timeoutMs = 120_000)
-                rows = r.a("items").objects().map { ImportRow(it) }
-                status = "識別出 ${rows.size} 天，請核對後確認保存" +
-                    if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
-                if (rows.isEmpty()) error = "沒識別出排班，請換一張更清晰的截圖"
+                if (mode == "local") {
+                    val text = localOcrText(ctx, uri)
+                    rows = parseRosterLocal(text, st.shifts, st.month).map { ImportRow(it) }
+                    status = "本地識別出 ${rows.size} 天，請核對後確認保存"
+                    if (rows.isEmpty()) error =
+                        "本地沒識別出排班（月曆膠囊圖本地較弱），可切換上方「AI 識別」再選一次圖"
+                } else {
+                    val (b64, mime) = readImageBase64(ctx, uri)
+                    val r = Api.call("POST", "/api/import/screenshot", JsonObject().apply {
+                        addProperty("imageBase64", b64); addProperty("mime", mime)
+                        addProperty("month", st.month.toString())
+                    }, timeoutMs = 120_000)
+                    rows = r.a("items").objects().map { ImportRow(it) }
+                    status = "識別出 ${rows.size} 天，請核對後確認保存" +
+                        if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
+                    if (rows.isEmpty()) error = "沒識別出排班，請換一張更清晰的截圖"
+                }
             } catch (e: Exception) {
-                error = e.message ?: "識別失敗"; status = ""
+                error = (e.message ?: "識別失敗") +
+                    if (mode == "local") "；可切換「AI 識別」再試" else ""
+                status = ""
             } finally { busy = false }
         }
     }
@@ -1321,8 +1336,15 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
     LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             CardBox {
-                Text("從相冊選排班截圖（MyDuty 月曆 / 更紙週列表），AI 識別後逐行核對再保存。",
+                Text("從相冊選排班截圖（更紙週列表 / MyDuty 月曆），識別後逐行核對再保存。本地識別在手機離線完成、免 API；月曆膠囊圖建議用 AI。",
                     color = t.muted, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = mode == "local", onClick = { mode = "local" },
+                        label = { Text("📱 本地識別（離線）") })
+                    FilterChip(selected = mode == "ai", onClick = { mode = "ai" },
+                        label = { Text("🤖 AI 識別") })
+                }
                 Text("當前瀏覽月份 ${st.month.year}年${st.month.monthValue}月（截圖標題不清時作提示）",
                     color = t.muted, fontSize = 12.sp)
                 Spacer(Modifier.height(10.dp))
@@ -1422,23 +1444,35 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
     var status by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var rows by remember { mutableStateOf<List<HolidayRow>>(emptyList()) }
+    var mode by remember { mutableStateOf("local") } // local=手機離線識別 / ai=服務器AI
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        busy = true; error = ""; status = "識別中…（約需十幾秒）"
+        busy = true; error = ""
+        status = if (mode == "local") "本地識別中…（圖片不離開手機）" else "AI 識別中…（約需十幾秒）"
         scope.launch {
             try {
-                val (b64, mime) = readImageBase64(ctx, uri)
-                val r = Api.call("POST", "/api/my-holidays/import-ai", JsonObject().apply {
-                    addProperty("imageBase64", b64); addProperty("mime", mime)
-                }, timeoutMs = 120_000)
-                rows = r.a("items").objects().map { HolidayRow(it) }
-                    .sortedBy { it.date }
-                status = "識別出 ${rows.size} 天假期，請核對後確認保存" +
-                    if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
-                if (rows.isEmpty()) error = "沒識別出假期表，請換一張更清晰的圖片"
+                if (mode == "local") {
+                    val text = localOcrText(ctx, uri)
+                    rows = parseHolidaysLocal(text, st.month.year).map { HolidayRow(it) }
+                    status = "本地識別出 ${rows.size} 天假期，請核對後確認保存"
+                    if (rows.isEmpty()) error =
+                        "本地沒識別出假期表，可切換上方「AI 識別」再選一次圖"
+                } else {
+                    val (b64, mime) = readImageBase64(ctx, uri)
+                    val r = Api.call("POST", "/api/my-holidays/import-ai", JsonObject().apply {
+                        addProperty("imageBase64", b64); addProperty("mime", mime)
+                    }, timeoutMs = 120_000)
+                    rows = r.a("items").objects().map { HolidayRow(it) }
+                        .sortedBy { it.date }
+                    status = "識別出 ${rows.size} 天假期，請核對後確認保存" +
+                        if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
+                    if (rows.isEmpty()) error = "沒識別出假期表，請換一張更清晰的圖片"
+                }
             } catch (e: Exception) {
-                error = e.message ?: "識別失敗"; status = ""
+                error = (e.message ?: "識別失敗") +
+                    if (mode == "local") "；可切換「AI 識別」再試" else ""
+                status = ""
             } finally { busy = false }
         }
     }
@@ -1464,7 +1498,7 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
                             })
                         }
                     })
-                    addProperty("source", "app-ai")
+                    addProperty("source", if (mode == "local") "app-local" else "app-ai")
                 })
                 toast("✓ 已保存 ${r.i("count", items.size)} 天假期到你的個人假期表")
                 rows = emptyList(); status = ""
@@ -1478,8 +1512,15 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
     LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             CardBox {
-                Text("從相冊選公司假期表圖片，AI 識別後逐行核對再保存到你的個人假期表（只影響你的賬號）。",
+                Text("從相冊選公司假期表圖片，識別後逐行核對再保存到你的個人假期表（只影響你的賬號）。本地識別在手機離線完成、免 API。",
                     color = t.muted, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = mode == "local", onClick = { mode = "local" },
+                        label = { Text("📱 本地識別（離線）") })
+                    FilterChip(selected = mode == "ai", onClick = { mode = "ai" },
+                        label = { Text("🤖 AI 識別") })
+                }
                 Spacer(Modifier.height(6.dp))
                 Text("⚠ 保存將按年份整年覆蓋你的個人假期表：同年舊個人假期會被這份表取代，請核對完整再保存。",
                     color = LEAVE_RED, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
