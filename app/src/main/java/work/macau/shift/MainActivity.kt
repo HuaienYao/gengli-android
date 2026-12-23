@@ -748,12 +748,12 @@ fun FitText(text: String, baseSp: Float, color: Color, fontWeight: FontWeight? =
     BoxWithConstraints(modifier) {
         var units = 0f
         for (ch in text) units += when {
-            ch.isDigit() -> 0.55f
-            ch == '-' || ch == '–' -> 0.33f
+            ch.isDigit() -> 0.62f
+            ch == '-' || ch == '–' -> 0.36f
             ch == '.' || ch == ':' -> 0.26f
             ch == ' ' -> 0.28f
-            ch == '+' -> 0.55f
-            ch in 'A'..'Z' || ch in 'a'..'z' -> 0.66f
+            ch == '+' -> 0.60f
+            ch in 'A'..'Z' || ch in 'a'..'z' -> 0.72f
             ch.code > 0x2E7F -> 1.0f
             else -> 0.62f
         }
@@ -800,8 +800,14 @@ fun TodayCard(st: AppState) {
         }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
             Text("明天", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
-            FitText(daySummary(tomorrowEntry), 18f * st.scale, Color.White, FontWeight.SemiBold,
+            // 班次一行、時間一行，避免擠成一行截斷
+            FitText(tomorrowEntry?.displayLabel?.ifEmpty { "未排班" } ?: "未排班",
+                18f * st.scale, Color.White, FontWeight.SemiBold,
                 Modifier.fillMaxWidth(), textAlign = TextAlign.End)
+            if (tomorrowEntry?.isWork == true)
+                FitText("${tomorrowEntry.effStart}–${tomorrowEntry.effEnd}",
+                    14f * st.scale, Color.White.copy(alpha = 0.92f), FontWeight.SemiBold,
+                    Modifier.fillMaxWidth(), textAlign = TextAlign.End)
         }
     }
 }
@@ -931,7 +937,7 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
                     date.dayOfWeek.value == 7 -> LEAVE_RED
                     else -> t.muted
                 })
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.width(3.dp))
             Text(WEEK[date.dayOfWeek.value % 7], fontSize = 9.sp, color = t.muted.copy(alpha = 0.55f))
         }
         Spacer(Modifier.height(5.dp))
@@ -947,12 +953,12 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
                 // 統一基準字號，FitText 按實際寬度縮字：小數標籤(8.5-5.5)盡量接近9-18大小
                 val fs = 15.5f * st.scale
                 Box(
-                    Modifier.fillMaxWidth().height((30 * st.scale).dp).clip(RoundedCornerShape(99.dp))
+                    Modifier.fillMaxWidth().height((30 * st.scale).dp).clip(RoundedCornerShape(9.dp))
                         .background(if (e.isWork) WORK_GREEN else LEAVE_RED),
                     contentAlignment = Alignment.Center
                 ) {
                     FitText(label, fs, Color.White, FontWeight.Bold,
-                        Modifier.fillMaxWidth().padding(horizontal = 1.dp), textAlign = TextAlign.Center)
+                        Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                 }
             } else {
                 Spacer(Modifier.height((30 * st.scale).dp))
@@ -960,7 +966,7 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
         }
         // 小字：OT/補假、公假名、備註
         val sub1 = buildString {
-            if (e != null && e.otMinutes > 0) append("OT +${fmtHours(e.otMinutes)}")
+            if (e != null && e.otMinutes > 0) append("OT+${fmtHours(e.otMinutes)}")
             if (e != null && e.compEarn > 0) append(if (isEmpty()) "補假+${fmtNum(e.compEarn)}" else " 補+${fmtNum(e.compEarn)}")
         }
         if (sub1.isNotEmpty()) FitText(sub1, 9.5f * st.scale, OT_ORANGE, FontWeight.SemiBold,

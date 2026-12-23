@@ -189,12 +189,15 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
             TimeField("實際開始", actualStart, { actualStart = it }, Modifier.weight(1f))
             TimeField("實際結束", actualEnd, { actualEnd = it }, Modifier.weight(1f))
         }
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("請假扣減", color = t.text, modifier = Modifier.weight(1f))
-            listOf(1.0 to "全天 1天", 0.5 to "半天 0.5天").forEach { (v, label) ->
-                FilterChip(selected = deduction == v, onClick = { deduction = v },
-                    label = { Text(label) }, modifier = Modifier.padding(start = 6.dp))
+        // 請假扣減只在 AL/SL/補假時顯示
+        if (e?.systemCode in listOf("AL", "SL", "COMP")) {
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("請假扣減", color = t.text, modifier = Modifier.weight(1f))
+                listOf(1.0 to "全天 1天", 0.5 to "半天 0.5天").forEach { (v, label) ->
+                    FilterChip(selected = deduction == v, onClick = { deduction = v },
+                        label = { Text(label) }, modifier = Modifier.padding(start = 6.dp))
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -238,7 +241,7 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
             syncDayOptimistic(st, date, optimistic, "PATCH", "/api/roster/day/adjust", body, toast, afterWrite,
                 successMsg = "✓ 已保存")
         }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(12.dp)) {
-            Text("保存調整（補假 · 實際時間 · 扣減 · 備註）")
+            Text(if (e?.systemCode in listOf("AL", "SL", "COMP")) "保存調整（補假 · 實際時間 · 扣減 · 備註）" else "保存調整（補假 · 實際時間 · 備註）")
         }
         if (e != null) {
             Spacer(Modifier.height(8.dp))
