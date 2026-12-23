@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -738,6 +739,33 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
     }
 }
 
+/** 按可用寬度自動縮字：計入系統字體放大(fontScale)，保證完整顯示不截斷/不省略 */
+@Composable
+fun FitText(text: String, baseSp: Float, color: Color, fontWeight: FontWeight? = null,
+            modifier: Modifier = Modifier, textAlign: TextAlign? = null,
+            maxLines: Int = 1, minSp: Float = 6f) {
+    val fontScale = LocalDensity.current.fontScale
+    BoxWithConstraints(modifier) {
+        var units = 0f
+        for (ch in text) units += when {
+            ch.isDigit() -> 0.58f
+            ch == '-' || ch == '–' -> 0.36f
+            ch == '.' || ch == ':' -> 0.30f
+            ch == ' ' -> 0.30f
+            ch == '+' -> 0.58f
+            ch in 'A'..'Z' || ch in 'a'..'z' -> 0.66f
+            ch.code > 0x2E7F -> 1.0f
+            else -> 0.62f
+        }
+        val perLine = if (maxLines > 1) units / maxLines else units
+        val fit = if (perLine > 0) (maxWidth.value * 0.96f) / (perLine * fontScale) else baseSp
+        val fs = minOf(baseSp, fit).coerceAtLeast(minSp)
+        Text(text, color = color, fontSize = fs.sp, fontWeight = fontWeight,
+            maxLines = maxLines, overflow = TextOverflow.Clip, textAlign = textAlign,
+            lineHeight = (fs * 1.18f).sp, softWrap = maxLines > 1)
+    }
+}
+
 @Composable
 fun TodayCard(st: AppState) {
     val t = LocalTheme.current
@@ -757,8 +785,8 @@ fun TodayCard(st: AppState) {
         Column(Modifier.weight(1.4f)) {
             Text("今天 · ${today.monthValue}月${today.dayOfMonth}日 星期${WEEK[today.dayOfWeek.value % 7]}",
                 color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
-            Text(daySummary(todayEntry), color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            FitText(daySummary(todayEntry), 26f * st.scale, Color.White, FontWeight.Bold,
+                Modifier.fillMaxWidth())
             val extra = buildString {
                 todayEntry?.let {
                     if (it.actualStart.isNotEmpty() || it.actualEnd.isNotEmpty())
@@ -767,13 +795,13 @@ fun TodayCard(st: AppState) {
                     if (it.note.isNotEmpty()) append(if (isEmpty()) it.note else " · ${it.note}")
                 }
             }
-            if (extra.isNotEmpty()) Text(extra, color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (extra.isNotEmpty()) FitText(extra, 13f * st.scale, Color.White.copy(alpha = 0.9f),
+                modifier = Modifier.fillMaxWidth(), maxLines = 2)
         }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
             Text("明天", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
-            Text(daySummary(tomorrowEntry), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            FitText(daySummary(tomorrowEntry), 18f * st.scale, Color.White, FontWeight.SemiBold,
+                Modifier.fillMaxWidth(), textAlign = TextAlign.End)
         }
     }
 }
@@ -787,7 +815,7 @@ fun InfoCard(mod: Modifier, title: String, value: String, frac: Float, color: Co
             .clickable { onClick() }.padding(12.dp)
     ) {
         Text("$title ›", color = t.muted, fontSize = 12.sp)
-        Text(value, color = t.text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        FitText(value, 16f, t.text, FontWeight.Bold, Modifier.fillMaxWidth())
         Spacer(Modifier.height(6.dp))
         LinearProgressIndicator(
             progress = { frac.coerceIn(0f, 1f) }, color = color,
@@ -927,8 +955,8 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
                         .background(if (e.isWork) WORK_GREEN else LEAVE_RED),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(label, color = Color.White, fontSize = fs.sp, fontWeight = FontWeight.Bold,
-                        maxLines = 1, overflow = TextOverflow.Clip)
+                    FitText(label, fs, Color.White, FontWeight.Bold,
+                        Modifier.fillMaxWidth().padding(horizontal = 2.dp), textAlign = TextAlign.Center)
                 }
             } else {
                 Spacer(Modifier.height((30 * st.scale).dp))
@@ -939,23 +967,21 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
             if (e != null && e.otMinutes > 0) append("OT +${fmtHours(e.otMinutes)}")
             if (e != null && e.compEarn > 0) append(if (isEmpty()) "補假+${fmtNum(e.compEarn)}" else " 補+${fmtNum(e.compEarn)}")
         }
-        if (sub1.isNotEmpty()) Text(sub1, color = OT_ORANGE, fontSize = (8.5f * st.scale).sp,
-            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Clip,
-            modifier = Modifier.padding(top = 2.dp))
+        if (sub1.isNotEmpty()) FitText(sub1, 9.5f * st.scale, OT_ORANGE, FontWeight.SemiBold,
+            Modifier.fillMaxWidth().padding(top = 2.dp), textAlign = TextAlign.Center)
         val holName = e?.holidayName?.ifEmpty { hol?.s("name") ?: "" } ?: (hol?.s("name") ?: "")
         if (holName.isNotEmpty()) {
             val kind = e?.holidayKind?.ifEmpty { hol?.s("kind") ?: "" } ?: (hol?.s("kind") ?: "")
             val prefix = when (kind) { "MH" -> if (e?.isWork == true) "公假上班 " else "公假 "; "COMPANY" -> "公司假 "; "BANK" -> "銀行假 "; else -> "" }
-            Text(prefix + holName, color = if (kind == "MH") LEAVE_RED else OT_ORANGE,
-                fontSize = (8f * st.scale).sp, maxLines = 2, lineHeight = (9.5f * st.scale).sp,
-                overflow = TextOverflow.Ellipsis)
+            FitText(prefix + holName, 9f * st.scale, if (kind == "MH") LEAVE_RED else OT_ORANGE,
+                FontWeight.SemiBold, Modifier.fillMaxWidth(), textAlign = TextAlign.Center, maxLines = 2)
         }
         if (e != null && e.note.isNotEmpty()) {
             val nfs = when {
                 e.note.length <= 6 -> 9f; e.note.length <= 10 -> 8f; else -> 7f
             } * st.scale
-            Text(e.note, color = t.muted, fontSize = nfs.sp, maxLines = 2,
-                lineHeight = (nfs + 1.5f).sp, overflow = TextOverflow.Ellipsis)
+            FitText(e.note, nfs, t.muted, modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center, maxLines = 2)
         }
     }
 }
