@@ -1953,12 +1953,15 @@ fun AdminScreen(st: AppState, toast: (String) -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(nuPw, { nuPw = it }, label = { Text("初始密碼（至少6位）") },
                     modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(nuAdmin, { nuAdmin = it }); Text("設為管理員", color = t.text)
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("設為管理員", color = t.text, modifier = Modifier.weight(1f))
+                    Switch(checked = nuAdmin, onCheckedChange = { nuAdmin = it })
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(nuMustChange, { nuMustChange = it })
-                    Text("首次登錄自行更改密碼", color = t.text)
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("首次登錄自行更改密碼", color = t.text, modifier = Modifier.weight(1f))
+                    Switch(checked = nuMustChange, onCheckedChange = { nuMustChange = it })
                 }
                 Button(enabled = !busy && nuName.trim().length >= 2 && nuPw.length >= 6,
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),

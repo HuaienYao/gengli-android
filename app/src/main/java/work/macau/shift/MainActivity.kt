@@ -748,17 +748,17 @@ fun FitText(text: String, baseSp: Float, color: Color, fontWeight: FontWeight? =
     BoxWithConstraints(modifier) {
         var units = 0f
         for (ch in text) units += when {
-            ch.isDigit() -> 0.58f
-            ch == '-' || ch == '–' -> 0.36f
-            ch == '.' || ch == ':' -> 0.30f
-            ch == ' ' -> 0.30f
-            ch == '+' -> 0.58f
+            ch.isDigit() -> 0.55f
+            ch == '-' || ch == '–' -> 0.33f
+            ch == '.' || ch == ':' -> 0.26f
+            ch == ' ' -> 0.28f
+            ch == '+' -> 0.55f
             ch in 'A'..'Z' || ch in 'a'..'z' -> 0.66f
             ch.code > 0x2E7F -> 1.0f
             else -> 0.62f
         }
         val perLine = if (maxLines > 1) units / maxLines else units
-        val fit = if (perLine > 0) (maxWidth.value * 0.96f) / (perLine * fontScale) else baseSp
+        val fit = if (perLine > 0) (maxWidth.value * 0.98f) / (perLine * fontScale) else baseSp
         val fs = minOf(baseSp, fit).coerceAtLeast(minSp)
         Text(text, color = color, fontSize = fs.sp, fontWeight = fontWeight,
             maxLines = maxLines, overflow = TextOverflow.Clip, textAlign = textAlign,
@@ -944,19 +944,15 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
             }
         ) { label ->
             if (label.isNotEmpty() && e != null) {
-                val fs = when {
-                    label.length <= 4 -> 15f
-                    label.length <= 5 -> 13.5f
-                    label.length <= 7 -> 11.5f
-                    else -> 10f
-                } * st.scale
+                // 統一基準字號，FitText 按實際寬度縮字：小數標籤(8.5-5.5)盡量接近9-18大小
+                val fs = 15.5f * st.scale
                 Box(
                     Modifier.fillMaxWidth().height((30 * st.scale).dp).clip(RoundedCornerShape(99.dp))
                         .background(if (e.isWork) WORK_GREEN else LEAVE_RED),
                     contentAlignment = Alignment.Center
                 ) {
                     FitText(label, fs, Color.White, FontWeight.Bold,
-                        Modifier.fillMaxWidth().padding(horizontal = 2.dp), textAlign = TextAlign.Center)
+                        Modifier.fillMaxWidth().padding(horizontal = 1.dp), textAlign = TextAlign.Center)
                 }
             } else {
                 Spacer(Modifier.height((30 * st.scale).dp))
