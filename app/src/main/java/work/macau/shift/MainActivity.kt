@@ -760,9 +760,13 @@ fun FitText(text: String, baseSp: Float, color: Color, fontWeight: FontWeight? =
         val perLine = if (maxLines > 1) units / maxLines else units
         val fit = if (perLine > 0) (maxWidth.value * 0.98f) / (perLine * fontScale) else baseSp
         val fs = minOf(baseSp, fit).coerceAtLeast(minSp)
+        // fillMaxWidth 必須：Text 預設 wrap 寬度時 textAlign 不生效，
+        // 明天區班次/時間貼左、日曆標籤在膠囊內貼左就是這個原因
         Text(text, color = color, fontSize = fs.sp, fontWeight = fontWeight,
-            maxLines = maxLines, overflow = TextOverflow.Clip, textAlign = textAlign,
-            lineHeight = (fs * 1.18f).sp, softWrap = maxLines > 1)
+            maxLines = maxLines, overflow = TextOverflow.Clip,
+            textAlign = textAlign ?: TextAlign.Start,
+            lineHeight = (fs * 1.18f).sp, softWrap = maxLines > 1,
+            modifier = Modifier.fillMaxWidth())
     }
 }
 
@@ -798,8 +802,10 @@ fun TodayCard(st: AppState) {
             if (extra.isNotEmpty()) FitText(extra, 13f * st.scale, Color.White.copy(alpha = 0.9f),
                 modifier = Modifier.fillMaxWidth(), maxLines = 2)
         }
+        // 明天區三行統一右對齊（標籤/班次/時間同一右邊緣）
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-            Text("明天", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+            Text("明天", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp,
+                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.End)
             // 班次一行、時間一行，避免擠成一行截斷
             FitText(tomorrowEntry?.displayLabel?.ifEmpty { "未排班" } ?: "未排班",
                 18f * st.scale, Color.White, FontWeight.SemiBold,

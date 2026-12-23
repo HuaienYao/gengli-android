@@ -88,12 +88,15 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
     var tempEnd by remember(date) { mutableStateOf(e?.customEnd ?: "") }
     var tempLabel by remember(date) { mutableStateOf(e?.customLabel ?: "") }
     var busy by remember { mutableStateOf(false) }
+    var compPickOpen by remember(date) { mutableStateOf(false) }
+    var compPickGen by remember(date) { mutableStateOf(0) }
 
-    fun putDay(shiftId: Long?, systemCode: String?, custom: Boolean = false) {
+    fun putDay(shiftId: Long?, systemCode: String?, custom: Boolean = false,
+               ded: Double = deduction) {
         // 樂觀更新：立即關面板+日曆即時顯示，後台同步，失敗回滾
         val body = JsonObject().apply {
             addProperty("date", date.toString())
-            addProperty("deduction", deduction)
+            addProperty("deduction", ded)
             addProperty("note", note)
             val isWorkPick = custom || st.shifts.firstOrNull { it.id == shiftId }?.kind == "work"
             if (isWorkPick && actualStart.isNotEmpty()) addProperty("actualStart", actualStart)
@@ -118,13 +121,56 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
             st, date, e, shift = shift, systemCode = systemCode,
             customStart = if (custom) tempStart else "", customEnd = if (custom) tempEnd else "",
             customLabel = if (custom) body.s("customLabel") else "",
-            note = note, deduction = deduction,
+            note = note, deduction = ded,
             actualStart = actualStart, actualEnd = actualEnd,
             compOverride = if (compManual) compVal else null,
             compEarn = if (compManual) compVal else (e?.compAutoEarn ?: 0.0))
         close()
         syncDayOptimistic(st, date, optimistic, "PUT", "/api/roster/day", body, toast, afterWrite,
             successMsg = if (custom) "✓ 臨時班次已保存" else "✓ 已填入這一天")
+    }
+
+    // 選補假：先寫補假日（PUT），再分配來源（POST /api/comp/use）；
+    // 分配失敗保留面板可重試（PUT 冪等），離線兩請求按序入隊列
+    fun saveCompDay(ded: Double, allocations: List<Pair<Long, Double>>) {
+        val body = JsonObject().apply {
+            addProperty("date", date.toString())
+            addProperty("deduction", ded)
+            addProperty("note", note)
+            if (compManual) addProperty("compOverride", compVal)
+            else addProperty("compOverrideClear", true)
+            addProperty("systemCode", "COMP")
+        }
+        val useBody = compUseBody(date.toString(), allocations)
+        val optimistic = buildOptimisticDay(
+            st, date, e, systemCode = "COMP", note = note, deduction = ded,
+            compOverride = if (compManual) compVal else null, compEarn = 0.0)
+        busy = true
+        scope.launch {
+            var daySaved = false
+            try {
+                val r = Api.call("PUT", "/api/roster/day", body)
+                daySaved = true
+                if (r.has("day") && !r.get("day").isJsonNull)
+                    runCatching { DayEntry.from(r.o("day")) }.getOrNull()
+                        ?.let { st.applyDay(date.toString(), it) }
+                if (r.has("home") && r.get("home").isJsonObject) st.home = r.o("home")
+                val r2 = Api.call("POST", "/api/comp/use", useBody)
+                if (r2.has("balance")) compSyncHome(st, r2.d("balance"))
+                st.scheduleWarnings()
+                st.showSnack("✓ 補假已保存，來源已分配")
+                close()
+            } catch (ex: OfflineException) {
+                Store.queueAdd("PUT", "/api/roster/day", body.toString())
+                Store.queueAdd("POST", "/api/comp/use", useBody.toString())
+                st.applyDay(date.toString(), optimistic)
+                toast("已離線保存，聯網後自動同步")
+                close()
+            } catch (ex: Exception) {
+                toast(if (daySaved) "補假日已保存，但來源分配失敗：${ex.message ?: "網絡錯誤"}，請重試"
+                      else "保存失敗：${ex.message ?: "網絡錯誤"}")
+            } finally { busy = false }
+        }
     }
 
     Column(Modifier.padding(horizontal = 18.dp).verticalScroll(rememberScrollState())) {
@@ -152,7 +198,33 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
                 }
             }
             items(SYSTEM_TYPES) { (code, label) ->
-                Chip(label, LEAVE_RED, e?.systemCode == code) { if (!busy) putDay(null, code) }
+                Chip(label, LEAVE_RED, e?.systemCode == code) {
+                    if (!busy) {
+                        // 補假先選來源（多選湊天數），不直接保存
+                        if (code == "COMP") { compPickGen++; compPickOpen = true }
+                        else putDay(null, code)
+                    }
+                }
+            }
+        }
+        if (compPickOpen) {
+            Spacer(Modifier.height(10.dp))
+            key(compPickGen) {
+                CompSourcePicker(
+                    date = date.toString(),
+                    initialDeduction = if (e?.systemCode == "COMP") e.deduction else deduction,
+                    allowDeductionChange = true, busy = busy, toast = toast,
+                    onConfirm = { ded, alloc -> saveCompDay(ded, alloc) },
+                    onSkip = { ded -> deduction = ded; putDay(null, "COMP", ded = ded) },
+                    onCancel = { compPickOpen = false }
+                )
+            }
+        } else if (e?.systemCode == "COMP") {
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = { compPickGen++; compPickOpen = true },
+                enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)) {
+                Text("補假來源：查看 / 改選來源")
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -189,8 +261,8 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
             TimeField("實際開始", actualStart, { actualStart = it }, Modifier.weight(1f))
             TimeField("實際結束", actualEnd, { actualEnd = it }, Modifier.weight(1f))
         }
-        // 請假扣減只在 AL/SL/補假時顯示
-        if (e?.systemCode in listOf("AL", "SL", "COMP")) {
+        // 請假扣減只在 AL/SL 顯示；補假扣減在上方選來源面板改（與分配同步）
+        if (e?.systemCode in listOf("AL", "SL")) {
             Spacer(Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("請假扣減", color = t.text, modifier = Modifier.weight(1f))
@@ -241,7 +313,7 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
             syncDayOptimistic(st, date, optimistic, "PATCH", "/api/roster/day/adjust", body, toast, afterWrite,
                 successMsg = "✓ 已保存")
         }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(12.dp)) {
-            Text(if (e?.systemCode in listOf("AL", "SL", "COMP")) "保存調整（補假 · 實際時間 · 扣減 · 備註）" else "保存調整（補假 · 實際時間 · 備註）")
+            Text(if (e?.systemCode in listOf("AL", "SL")) "保存調整（補假 · 實際時間 · 扣減 · 備註）" else "保存調整（補假 · 實際時間 · 備註）")
         }
         if (e != null) {
             Spacer(Modifier.height(8.dp))
@@ -357,7 +429,7 @@ fun SubScreen(st: AppState, onBack: () -> Unit, onReload: () -> Unit, toast: (St
             Screen.SHIFTS -> ShiftsScreen(st, onReload, toast)
             Screen.LEAVE_AL -> LeaveScreen("AL")
             Screen.LEAVE_SL -> LeaveScreen("SL")
-            Screen.COMP -> CompScreen()
+            Screen.COMP -> CompScreen(st, toast)
             Screen.OT -> OTScreen()
             Screen.SUMMARY -> SummaryScreen(st, toast)
             Screen.PREDICT -> PredictScreen()
@@ -549,51 +621,6 @@ fun LeaveRow(j: JsonObject, type: String) {
                     color = t.muted, fontSize = 12.sp)
             }
         }
-    }
-}
-
-@Composable
-fun CompScreen() {
-    val t = LocalTheme.current
-    var data by remember { mutableStateOf<JsonObject?>(null) }
-    var error by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
-        runCatching { data = Api.getCached("/api/comp").first }
-            .onFailure { error = it.message ?: "載入失敗" }
-    }
-    LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            CardBox {
-                if (error.isNotEmpty()) Text(error, color = LEAVE_RED)
-                else if (data == null) Text("載入中…", color = t.muted)
-                else {
-                    Text("補假餘額 ${fmtNum(data!!.d("balance"))} 天", fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold, color = t.text)
-                    Text("共賺取 ${fmtNum(data!!.d("earned"))} · 已用 ${fmtNum(data!!.d("used"))}",
-                        color = t.muted, fontSize = 13.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Text(data!!.s("rules"), color = t.muted, fontSize = 12.sp)
-                }
-            }
-        }
-        val entries = data?.a("entries")?.map { it.asJsonObject }?.reversed() ?: emptyList()
-        items(entries) { j ->
-            CardBox {
-                Row {
-                    Column(Modifier.weight(1f)) {
-                        Text("${j.s("date")} ${j.s("weekday")}", color = t.text, fontWeight = FontWeight.SemiBold)
-                        Text(j.s("reason"), color = t.muted, fontSize = 12.sp)
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text((if (j.d("delta") >= 0) "+" else "") + fmtNum(j.d("delta")) + " 天",
-                            color = if (j.d("delta") >= 0) WORK_GREEN else LEAVE_RED,
-                            fontWeight = FontWeight.Bold)
-                        Text("餘額 ${fmtNum(j.d("balance"))}", color = t.muted, fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-        item { Spacer(Modifier.height(20.dp)) }
     }
 }
 
