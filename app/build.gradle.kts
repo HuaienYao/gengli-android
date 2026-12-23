@@ -12,8 +12,24 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "0.1.0"
+        // 瘦身：只打包 arm64-v8a（ML Kit 多架構模型是 53MB 主因）
+        ndk { abiFilters += "arm64-v8a" }
+        // 只保留中文/英文資源，去除庫里的其它語言包
+        resConfigs("zh", "en")
     }
-    buildTypes { release { isMinifyEnabled = false } }
+    buildTypes {
+        // debug 包同樣混淆+資源壓縮瘦身，保持 debug 簽名可直接安裝
+        debug {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
