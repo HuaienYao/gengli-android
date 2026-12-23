@@ -88,7 +88,7 @@ class MainActivity : ComponentActivity() {
 }
 
 enum class Screen { HOME, SHIFTS, LEAVE_AL, LEAVE_SL, COMP, OT, SUMMARY, PREDICT, SETTINGS, STATS, SEARCH,
-    THEMES, IMPORT, HOLIDAY_IMPORT, BACKUP }
+    THEMES, IMPORT, HOLIDAY_IMPORT, BACKUP, ADMIN }
 
 class AppState {
     var loggedIn by mutableStateOf(Store.token.isNotEmpty())
@@ -96,6 +96,7 @@ class AppState {
     var theme by mutableStateOf(themeById(Store.themeId))
     var displaySize by mutableStateOf(Store.displaySize)
     var me by mutableStateOf<JsonObject?>(null)
+    var mustChangePassword by mutableStateOf(false)
     var shifts by mutableStateOf<List<Shift>>(emptyList())
     var home by mutableStateOf<JsonObject?>(null)
     var month by mutableStateOf(YearMonth.from(todayMacau()))
@@ -199,7 +200,10 @@ fun AppRoot() {
             val (ok, fail) = Api.syncQueue()
             if (ok > 0) toast("離線修改已同步 $ok 項")
             if (fail > 0) toast("$fail 項離線修改與服務器衝突，已以服務器為準")
-            st.me = Api.getCached("/api/me").first
+            st.me = Api.call("GET", "/api/me")
+            Store.cachePut("/api/me", st.me.toString())
+            st.mustChangePassword = st.me?.b("mustChangePassword") == true
+            if (st.mustChangePassword) return // 強制改密頁，改完才載入主界面
             val s = st.settings
             if (s.s("theme").isNotEmpty()) { st.theme = themeById(s.s("theme")); Store.themeId = s.s("theme") }
             if (s.s("displaySize").isNotEmpty()) { st.displaySize = s.s("displaySize"); Store.displaySize = s.s("displaySize") }
@@ -236,6 +240,9 @@ fun AppRoot() {
           Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             if (!st.loggedIn) {
                 LoginScreen(onDone = { st.loggedIn = true })
+            } else if (st.mustChangePassword) {
+                ChangePasswordScreen(st, onDone = { scope.launch { loadAll() } },
+                    onLogout = { Store.token = ""; st.mustChangePassword = false; st.loggedIn = false })
             } else {
                 // 返回手勢/鍵：子頁回日曆（配合下方過渡動畫）
                 BackHandler(enabled = st.screen != Screen.HOME) { st.screen = Screen.HOME }
@@ -295,14 +302,18 @@ fun LoginScreen(onDone: () -> Unit) {
     var password by remember { mutableStateOf("") }
     var isRegister by remember { mutableStateOf(false) }
     var regOpen by remember { mutableStateOf<Boolean?>(null) }
+    var regMode by remember { mutableStateOf("") } // closed|invite|open
+    var inviteCode by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var serverOpen by remember { mutableStateOf(false) } // 服務器地址默認隱藏，底部小字展開
     LaunchedEffect(server) {
-        regOpen = runCatching {
+        runCatching {
             Store.server = server
-            Api.call("GET", "/api/auth/registration-open", auth = false).b("open")
-        }.getOrNull()
+            val r = Api.call("GET", "/api/auth/registration-open", auth = false)
+            regMode = r.s("mode").ifEmpty { if (r.b("open")) "open" else "closed" }
+            regOpen = regMode != "closed"
+        }.onFailure { regOpen = null }
     }
     Column(
         Modifier.fillMaxSize().padding(28.dp),
@@ -325,6 +336,11 @@ fun LoginScreen(onDone: () -> Unit) {
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(email, { email = it }, label = { Text("電郵") },
                 modifier = Modifier.fillMaxWidth(), singleLine = true)
+            if (regMode == "invite") {
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(inviteCode, { inviteCode = it }, label = { Text("邀請碼（必填）") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+            }
         }
         Spacer(Modifier.height(10.dp))
         OutlinedTextField(password, { password = it }, label = { Text("密碼") },
@@ -342,7 +358,10 @@ fun LoginScreen(onDone: () -> Unit) {
                         Store.server = server
                         val body = JsonObject().apply {
                             addProperty("username", username.trim()); addProperty("password", password)
-                            if (isRegister) addProperty("email", email.trim())
+                            if (isRegister) {
+                                addProperty("email", email.trim())
+                                if (inviteCode.isNotBlank()) addProperty("inviteCode", inviteCode.trim())
+                            }
                         }
                         val r = Api.call("POST", if (isRegister) "/api/auth/register" else "/api/auth/login", body, auth = false)
                         if (r.s("token").isEmpty()) { error = "登錄失敗：服務器未返回憑證"; return@launch }
@@ -363,6 +382,8 @@ fun LoginScreen(onDone: () -> Unit) {
         } else if (regOpen == false) {
             Text("註冊已關閉（管理員設定）", color = t.muted, fontSize = 12.sp)
         }
+        if (isRegister && regMode == "invite")
+            Text("邀請碼註冊：請填寫管理員給你的邀請碼", color = t.muted, fontSize = 12.sp)
         Spacer(Modifier.height(28.dp))
         Text(if (serverOpen) "收起服務器設置" else "服務器設置",
             color = t.muted, fontSize = 12.sp,
@@ -995,5 +1016,64 @@ fun MonthPicker(current: YearMonth, onPick: (YearMonth) -> Unit, onDismiss: () -
                 shape = RoundedCornerShape(12.dp)) { Text("回到本月") }
             Spacer(Modifier.height(14.dp))
         }
+    }
+}
+
+/** 首次登錄強制改密頁：管理員建號勾選後，改完才進主界面 */
+@Composable
+fun ChangePasswordScreen(st: AppState, onDone: () -> Unit, onLogout: () -> Unit) {
+    val t = LocalTheme.current
+    val scope = rememberCoroutineScope()
+    var current by remember { mutableStateOf("") }
+    var newPw by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    Column(
+        Modifier.fillMaxSize().padding(28.dp),
+        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("更曆", fontSize = 44.sp, fontWeight = FontWeight.Bold, color = t.accent)
+        Text("首次登錄，請先更改密碼", color = t.muted, fontSize = 15.sp)
+        Spacer(Modifier.height(10.dp))
+        Text("你好 ${st.me?.s("username") ?: Store.username}，請把初始密碼改成你自己的密碼，改完進入主界面。",
+            color = t.muted, fontSize = 13.sp)
+        Spacer(Modifier.height(24.dp))
+        OutlinedTextField(current, { current = it }, label = { Text("初始密碼") },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(newPw, { newPw = it }, label = { Text("新密碼（至少6位）") },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(confirm, { confirm = it }, label = { Text("再輸入一次新密碼") },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+        if (error.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp)); Text(error, color = LEAVE_RED, fontSize = 13.sp)
+        }
+        Spacer(Modifier.height(20.dp))
+        Button(
+            onClick = {
+                if (newPw != confirm) { error = "兩次輸入的新密碼不一致"; return@Button }
+                busy = true; error = ""
+                scope.launch {
+                    try {
+                        Api.call("POST", "/api/me/change-password", JsonObject().apply {
+                            addProperty("currentPassword", current)
+                            addProperty("newPassword", newPw)
+                        })
+                        st.mustChangePassword = false
+                        onDone()
+                    } catch (e: Exception) { error = e.message ?: "失敗" } finally { busy = false }
+                }
+            },
+            enabled = !busy && current.isNotEmpty() && newPw.length >= 6,
+            modifier = Modifier.fillMaxWidth().height(50.dp),
+            shape = RoundedCornerShape(14.dp)
+        ) { Text(if (busy) "處理中…" else "更改密碼並進入", fontSize = 16.sp) }
+        Spacer(Modifier.height(12.dp))
+        TextButton(onClick = onLogout) { Text("退出登入") }
     }
 }

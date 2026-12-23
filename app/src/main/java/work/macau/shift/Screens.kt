@@ -322,16 +322,10 @@ fun MenuSheet(st: AppState, close: () -> Unit, toast: (String) -> Unit) {
         item("🎨", "主題", st.theme.name) { st.screen = Screen.THEMES }
         item("⚙️", "設置") { st.screen = Screen.SETTINGS }
         if (st.me?.b("isAdmin") == true) {
-            val open = st.me?.b("registrationOpen") ?: false
-            item("👑", "管理員：註冊開關", if (open) "開放中" else "已關閉") {
-                scope.launch {
-                    runCatching {
-                        Api.call("PATCH", "/api/admin/registration",
-                            JsonObject().apply { addProperty("open", !open) })
-                        st.me = Api.getCached("/api/me").first
-                        toast(if (!open) "註冊已開放" else "註冊已關閉")
-                    }.onFailure { toast(it.message ?: "失敗") }
-                }
+            val mode = st.me?.s("registrationMode") ?: ""
+            item("👑", "管理員後台", when (mode) {
+                "invite" -> "邀請碼註冊"; "open" -> "開放註冊"; else -> "註冊關閉" }) {
+                st.screen = Screen.ADMIN
             }
         }
         item("🚪", "登出") {
@@ -349,7 +343,7 @@ fun SubScreen(st: AppState, onBack: () -> Unit, onReload: () -> Unit, toast: (St
         Screen.COMP -> "補假賬本"; Screen.OT -> "OT 明細"; Screen.SUMMARY -> "月度總結"
         Screen.PREDICT -> "班次預測"; Screen.SETTINGS -> "設置"; Screen.HOME -> ""
         Screen.STATS -> "月度統計"; Screen.SEARCH -> "搜索排班/備註"
-        Screen.THEMES -> "主題"; Screen.IMPORT -> "截圖導入班表"; Screen.HOLIDAY_IMPORT -> "假期表導入"; Screen.BACKUP -> "備份與還原"
+        Screen.THEMES -> "主題"; Screen.IMPORT -> "截圖導入班表"; Screen.HOLIDAY_IMPORT -> "假期表導入"; Screen.BACKUP -> "備份與還原"; Screen.ADMIN -> "管理員後台"
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -371,6 +365,7 @@ fun SubScreen(st: AppState, onBack: () -> Unit, onReload: () -> Unit, toast: (St
             Screen.IMPORT -> ImportScreen(st, onReload, onBack, toast)
             Screen.HOLIDAY_IMPORT -> HolidayImportScreen(st, onReload, onBack, toast)
             Screen.BACKUP -> BackupScreen(st, onReload, toast)
+            Screen.ADMIN -> AdminScreen(st, toast)
             Screen.HOME -> {}
         }
     }
@@ -1822,5 +1817,239 @@ fun BackupScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) {
                 TextButton(onClick = { confirmOverwrite = false }) { Text("取消") }
             }
         )
+    }
+}
+
+/** 管理員後台：註冊模式 / 用戶管理（添加/停用/重置/刪除）/ 邀請碼 / 審計 */
+@Composable
+fun AdminScreen(st: AppState, toast: (String) -> Unit) {
+    val t = LocalTheme.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var users by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var invites by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var audit by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var mode by remember { mutableStateOf(st.me?.s("registrationMode") ?: "closed") }
+    var busy by remember { mutableStateOf(false) }
+    var resetResult by remember { mutableStateOf("") }
+    // 添加用戶表單
+    var nuName by remember { mutableStateOf("") }
+    var nuEmail by remember { mutableStateOf("") }
+    var nuPw by remember { mutableStateOf("") }
+    var nuAdmin by remember { mutableStateOf(false) }
+    var nuMustChange by remember { mutableStateOf(true) }
+    // 邀請碼表單
+    var invMaxUses by remember { mutableStateOf("1") }
+    var invDays by remember { mutableStateOf("7") }
+    var invNote by remember { mutableStateOf("") }
+
+    suspend fun reload() {
+        val u = Api.call("GET", "/api/admin/users")
+        users = u.a("users").objects(); mode = u.s("registrationMode", mode)
+        invites = Api.call("GET", "/api/admin/invites").a("invites").objects()
+        audit = Api.call("GET", "/api/admin/audit?limit=50").a("entries").objects()
+    }
+    LaunchedEffect(Unit) { runCatching { reload() }.onFailure { toast(it.message ?: "載入失敗") } }
+    fun act(block: suspend () -> String) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            runCatching { val msg = block(); reload(); msg }
+                .onSuccess { toast(it) }
+                .onFailure { toast(it.message ?: "操作失敗") }
+            busy = false
+        }
+    }
+    fun confirm(title: String, msg: String, ok: () -> Unit) {
+        android.app.AlertDialog.Builder(ctx).setTitle(title).setMessage(msg)
+            .setPositiveButton("確定") { _, _ -> ok() }
+            .setNegativeButton("取消", null).show()
+    }
+
+    LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            CardBox {
+                Text("註冊模式", fontWeight = FontWeight.Bold, color = t.text, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("closed" to "關閉註冊", "invite" to "邀請碼註冊", "open" to "開放註冊")
+                        .forEach { (m, label) ->
+                            FilterChip(selected = mode == m, enabled = !busy, onClick = {
+                                act {
+                                    Api.call("PATCH", "/api/admin/registration",
+                                        JsonObject().apply { addProperty("mode", m) })
+                                    st.me = runCatching { Api.call("GET", "/api/me") }.getOrNull() ?: st.me
+                                    "註冊模式：$label"
+                                }
+                            }, label = { Text(label) })
+                        }
+                }
+                Text("邀請碼模式下，新用戶註冊必須填有效邀請碼。", color = t.muted, fontSize = 12.sp)
+            }
+        }
+        item { Text("用戶管理（${users.size}）", fontWeight = FontWeight.Bold, color = t.text, fontSize = 16.sp) }
+        if (resetResult.isNotEmpty()) item {
+            Text(resetResult, color = Color(0xFFB45309), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
+        items(users) { u ->
+            val id = u.d("id").toLong(); val name = u.s("username")
+            CardBox {
+                Text(name + (if (u.b("isAdmin")) "（管理員）" else "") +
+                    (if (u.b("isSelf")) "（你）" else "") +
+                    (if (u.b("disabled")) " · 已停用" else "") +
+                    (if (u.b("mustChangePassword")) " · 待首次改密" else ""),
+                    color = t.text, fontWeight = FontWeight.SemiBold)
+                Text("${u.s("email").ifEmpty { "無郵箱" }} · 排班 ${u.i("rosterDays")} 天 · ${u.s("createdAt")}",
+                    color = t.muted, fontSize = 12.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(enabled = !busy, onClick = {
+                        act {
+                            Api.call("PATCH", "/api/admin/users/$id", JsonObject().apply {
+                                addProperty("disabled", !u.b("disabled")) })
+                            if (u.b("disabled")) "已啟用 $name" else "已停用 $name"
+                        }
+                    }) { Text(if (u.b("disabled")) "啟用" else "停用", fontSize = 13.sp) }
+                    OutlinedButton(enabled = !busy, onClick = {
+                        act {
+                            Api.call("PATCH", "/api/admin/users/$id", JsonObject().apply {
+                                addProperty("isAdmin", !u.b("isAdmin")) })
+                            if (u.b("isAdmin")) "已取消 $name 管理員" else "已設 $name 為管理員"
+                        }
+                    }) { Text(if (u.b("isAdmin")) "取消管理員" else "設管理員", fontSize = 13.sp) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(enabled = !busy, onClick = {
+                        confirm("重置密碼", "重置 $name 的密碼？將生成隨機密碼，只顯示一次。") {
+                            act {
+                                val r = Api.call("POST", "/api/admin/users/$id/reset-password", JsonObject())
+                                resetResult = "$name 的新密碼：${r.s("password")}（請轉告本人，只顯示這一次）"
+                                "密碼已重置"
+                            }
+                        }
+                    }) { Text("重置密碼", fontSize = 13.sp) }
+                    OutlinedButton(enabled = !busy, onClick = {
+                        confirm("刪除用戶", "刪除 $name？其班次/排班/假期表等全部數據將一併刪除，不可恢復！") {
+                            act { Api.call("DELETE", "/api/admin/users/$id"); "已刪除 $name" }
+                        }
+                    }, colors = ButtonDefaults.outlinedButtonColors(contentColor = LEAVE_RED)) {
+                        Text("刪除", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+        item {
+            CardBox {
+                Text("添加用戶", fontWeight = FontWeight.Bold, color = t.text, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(nuName, { nuName = it }, label = { Text("用戶名") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(nuEmail, { nuEmail = it }, label = { Text("郵箱（可選）") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(nuPw, { nuPw = it }, label = { Text("初始密碼（至少6位）") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(nuAdmin, { nuAdmin = it }); Text("設為管理員", color = t.text)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(nuMustChange, { nuMustChange = it })
+                    Text("首次登錄自行更改密碼", color = t.text)
+                }
+                Button(enabled = !busy && nuName.trim().length >= 2 && nuPw.length >= 6,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+                    onClick = {
+                        act {
+                            Api.call("POST", "/api/admin/users", JsonObject().apply {
+                                addProperty("username", nuName.trim())
+                                addProperty("email", nuEmail.trim())
+                                addProperty("password", nuPw)
+                                addProperty("isAdmin", nuAdmin)
+                                addProperty("mustChangePassword", nuMustChange)
+                            })
+                            nuName = ""; nuEmail = ""; nuPw = ""; nuAdmin = false; nuMustChange = true
+                            "用戶已添加"
+                        }
+                    }) { Text("添加用戶") }
+            }
+        }
+        item { Text("邀請碼（${invites.size}）", fontWeight = FontWeight.Bold, color = t.text, fontSize = 16.sp) }
+        items(invites) { inv ->
+            val id = inv.d("id").toLong(); val code = inv.s("code")
+            CardBox {
+                Text(code + (if (!inv.b("enabled")) " · 已停用" else "") +
+                    (if (inv.b("expired")) " · 已過期" else ""),
+                    color = t.text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("已用 ${inv.i("usedCount")}/${if (inv.i("maxUses") == 0) "不限" else inv.i("maxUses").toString()} 次" +
+                    (if (inv.s("expiresAt").isNotEmpty()) " · 過期 ${inv.s("expiresAt")} UTC" else "") +
+                    (if (inv.s("note").isNotEmpty()) " · ${inv.s("note")}" else "") +
+                    (if (inv.s("lastUsedBy").isNotEmpty()) " · 最近 ${inv.s("lastUsedBy")} 使用" else ""),
+                    color = t.muted, fontSize = 12.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = {
+                        val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                            as android.content.ClipboardManager
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("invite", code))
+                        toast("邀請碼已複製")
+                    }) { Text("複製", fontSize = 13.sp) }
+                    OutlinedButton(enabled = !busy, onClick = {
+                        act {
+                            Api.call("PATCH", "/api/admin/invites/$id", JsonObject().apply {
+                                addProperty("enabled", !inv.b("enabled")) })
+                            if (inv.b("enabled")) "邀請碼已停用" else "邀請碼已啟用"
+                        }
+                    }) { Text(if (inv.b("enabled")) "停用" else "啟用", fontSize = 13.sp) }
+                    OutlinedButton(enabled = !busy, onClick = {
+                        confirm("刪除邀請碼", "刪除邀請碼 $code？") {
+                            act { Api.call("DELETE", "/api/admin/invites/$id"); "邀請碼已刪除" }
+                        }
+                    }, colors = ButtonDefaults.outlinedButtonColors(contentColor = LEAVE_RED)) {
+                        Text("刪除", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+        item {
+            CardBox {
+                Text("生成邀請碼", fontWeight = FontWeight.Bold, color = t.text, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(invMaxUses, { invMaxUses = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("使用次數（0=不限）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(invDays, { invDays = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("有效天數（0=不過期）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(invNote, { invNote = it }, label = { Text("備註（如：給家人）") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(8.dp))
+                Button(enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp), onClick = {
+                        act {
+                            Api.call("POST", "/api/admin/invites", JsonObject().apply {
+                                addProperty("maxUses", invMaxUses.toIntOrNull() ?: 1)
+                                addProperty("expiresDays", invDays.toIntOrNull() ?: 0)
+                                addProperty("note", invNote)
+                            })
+                            invNote = ""
+                            "邀請碼已生成"
+                        }
+                    }) { Text("生成邀請碼") }
+            }
+        }
+        item { Text("操作審計（最近50條）", fontWeight = FontWeight.Bold, color = t.text, fontSize = 16.sp) }
+        items(audit) { e ->
+            CardBox {
+                Text("${e.s("action")} · ${e.s("target")}", color = t.text, fontSize = 14.sp)
+                Text("${e.s("adminName")} · ${e.s("createdAt")} UTC" +
+                    (if (e.s("detail").isNotEmpty()) " · ${e.s("detail")}" else ""),
+                    color = t.muted, fontSize = 12.sp)
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
     }
 }
