@@ -224,13 +224,41 @@ fun DaySheet(st: AppState, date: LocalDate, close: () -> Unit,
 @Composable
 fun MenuSheet(st: AppState, close: () -> Unit, toast: (String) -> Unit) {
     val t = LocalTheme.current
+    val ctx = LocalContext.current
+    fun exportMonthCsv(st: AppState) {
+        val rows = st.days.values.filter { it.date.startsWith(st.month.toString()) }
+            .sortedBy { it.date }
+        if (rows.isEmpty()) { toast("本月還沒有排班數據"); return }
+        fun esc(v: String) = "\"" + v.replace("\"", "\"\"") + "\""
+        val csv = buildString {
+            appendLine("日期,班次,開始,結束,實際開始,實際結束,OT分鐘,扣減,補假,備註")
+            rows.forEach { e ->
+                appendLine(listOf(e.date, esc(e.displayLabel), e.effStart, e.effEnd,
+                    e.actualStart, e.actualEnd, e.otMinutes.toString(),
+                    fmtNum(e.deduction), fmtNum(e.compEarn), esc(e.note)).joinToString(","))
+            }
+        }
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "text/csv"
+            putExtra(android.content.Intent.EXTRA_SUBJECT, "更曆 ${st.month} 排班")
+            putExtra(android.content.Intent.EXTRA_TEXT, csv)
+        }
+        runCatching { ctx.startActivity(android.content.Intent.createChooser(send, "分享 CSV")) }
+            .onFailure { toast("沒有可分享的應用") }
+    }
+    fun openWebImport() {
+        val url = Store.server.trimEnd('/') + "/"
+        val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+        runCatching { ctx.startActivity(i); toast("在網站菜單選「截圖導入」上傳更紙") }
+            .onFailure { toast("打不開瀏覽器") }
+    }
     val scope = rememberCoroutineScope()
     Column(Modifier.padding(horizontal = 18.dp).verticalScroll(rememberScrollState())) {
         Text("更曆 Shift Calendar", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = t.text)
         Text(Store.username, color = t.muted, fontSize = 13.sp)
         Spacer(Modifier.height(14.dp))
         @Composable
-    fun group(title: String) {
+        fun group(title: String) {
             Text(title, color = t.muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
         }
         @Composable
@@ -251,10 +279,14 @@ fun MenuSheet(st: AppState, close: () -> Unit, toast: (String) -> Unit) {
         item("🤒", "SL 病假詳情") { st.screen = Screen.LEAVE_SL }
         item("🎁", "補假賬本") { st.screen = Screen.COMP }
         group("數據")
+        item("📈", "月度統計") { st.screen = Screen.STATS }
+        item("🔍", "搜索排班/備註") { st.screen = Screen.SEARCH }
         item("⏱", "OT 明細") { st.screen = Screen.OT }
         item("📊", "月度總結") { st.screen = Screen.SUMMARY }
         if (st.settings.b("casinoEnabled") && st.settings.b("casinoPredictEnabled"))
             item("🎰", "班次預測") { st.screen = Screen.PREDICT }
+        item("📤", "導出本月 CSV 分享") { exportMonthCsv(st) }
+        item("📷", "截圖導入（網站）") { openWebImport() }
         group("系統")
         item("🎨", "主題", st.theme.name) { st.screen = Screen.SETTINGS }
         item("⚙️", "設置") { st.screen = Screen.SETTINGS }
@@ -285,6 +317,7 @@ fun SubScreen(st: AppState, onBack: () -> Unit, onReload: () -> Unit, toast: (St
         Screen.SHIFTS -> "班次管理"; Screen.LEAVE_AL -> "AL 年假詳情"; Screen.LEAVE_SL -> "SL 病假詳情"
         Screen.COMP -> "補假賬本"; Screen.OT -> "OT 明細"; Screen.SUMMARY -> "月度總結"
         Screen.PREDICT -> "班次預測"; Screen.SETTINGS -> "設置"; Screen.HOME -> ""
+        Screen.STATS -> "月度統計"; Screen.SEARCH -> "搜索排班/備註"
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -300,6 +333,8 @@ fun SubScreen(st: AppState, onBack: () -> Unit, onReload: () -> Unit, toast: (St
             Screen.SUMMARY -> SummaryScreen(st, toast)
             Screen.PREDICT -> PredictScreen()
             Screen.SETTINGS -> SettingsScreen(st, onReload, toast)
+            Screen.STATS -> StatsScreen(st)
+            Screen.SEARCH -> SearchScreen(st)
             Screen.HOME -> {}
         }
     }
@@ -849,5 +884,119 @@ fun SettingsScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) 
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = LEAVE_RED)) { Text("登出") }
         }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+
+// ---------- 月度統計：近6個月上班/RDO/OT 條形圖（真實數據） ----------
+@Composable
+fun StatsScreen(st: AppState) {
+    val t = LocalTheme.current
+    var rows by remember { mutableStateOf<List<Triple<YearMonth, IntArray, Int>>>(emptyList()) }
+    var err by remember { mutableStateOf("") }
+    LaunchedEffect(st.month) {
+        err = ""
+        rows = runCatching {
+            (5 downTo 0).map { back ->
+                val m = st.month.minusMonths(back.toLong())
+                val days = Api.getCached("/api/roster?month=$m").first.a("days").objects()
+                    .mapNotNull { runCatching { DayEntry.from(it) }.getOrNull() }
+                val work = days.count { it.isWork }
+                val rdo = days.count { it.systemCode == "RDO" }
+                val leave = days.count { it.isLeave && it.systemCode != "RDO" }
+                Triple(m, intArrayOf(work, rdo, leave), days.sumOf { it.otMinutes })
+            }
+        }.getOrElse { err = it.message ?: "載入失敗"; emptyList() }
+    }
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Text("近 6 個月（截至 ${st.month.year}年${st.month.monthValue}月）",
+                color = t.muted, fontSize = 13.sp)
+            if (err.isNotEmpty()) Text(err, color = LEAVE_RED, fontSize = 13.sp)
+            if (rows.isEmpty() && err.isEmpty()) Text("載入中…", color = t.muted)
+        }
+        items(rows) { (m, c, ot) ->
+            CardBox {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${m.year}/${m.monthValue}", fontWeight = FontWeight.Bold, color = t.text,
+                        modifier = Modifier.width(72.dp))
+                    Text("OT ${fmtHours(ot)}", color = OT_ORANGE, fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.height(8.dp))
+                listOf("上班" to (c[0] to WORK_GREEN), "RDO" to (c[1] to LEAVE_RED),
+                    "其他假期" to (c[2] to t.accent)).forEach { (label, vc) ->
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(vertical = 2.dp)) {
+                        Text(label, color = t.muted, fontSize = 12.sp, modifier = Modifier.width(64.dp))
+                        Box(Modifier.weight(1f).height(12.dp).clip(RoundedCornerShape(6.dp))
+                            .background(t.border)) {
+                            Box(Modifier.fillMaxWidth((vc.first / 31f).coerceIn(0f, 1f))
+                                .height(12.dp).clip(RoundedCornerShape(6.dp)).background(vc.second))
+                        }
+                        Text(" ${vc.first}天", color = t.text, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+// ---------- 搜索：近12個月班次標籤/備註/假期名 ----------
+@Composable
+fun SearchScreen(st: AppState) {
+    val t = LocalTheme.current
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<DayEntry>>(emptyList()) }
+    var status by remember { mutableStateOf("輸入關鍵字，搜索近 12 個月的班次、備註") }
+    fun search() {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        status = "搜索中…"; results = emptyList()
+        scope.launch {
+            runCatching {
+                val all = mutableListOf<DayEntry>()
+                for (back in 11 downTo 0) {
+                    val m = YearMonth.from(todayMacau()).minusMonths(back.toLong())
+                    all += Api.getCached("/api/roster?month=$m").first.a("days").objects()
+                        .mapNotNull { runCatching { DayEntry.from(it) }.getOrNull() }
+                }
+                results = all.filter {
+                    it.displayLabel.contains(q, true) || it.note.contains(q, true) ||
+                        it.holidayName.contains(q, true) || it.date.contains(q)
+                }.sortedByDescending { it.date }
+                status = "找到 ${results.size} 天"
+            }.onFailure { status = it.message ?: "搜索失敗" }
+        }
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(query, { query = it }, label = { Text("關鍵字（如 9-18、補假、備註詞）") },
+                singleLine = true, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { search() }, shape = RoundedCornerShape(12.dp)) { Text("搜索") }
+        }
+        Text(status, color = t.muted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(results) { e ->
+                CardBox {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(e.date, fontWeight = FontWeight.Bold, color = t.text)
+                        Spacer(Modifier.width(10.dp))
+                        if (e.displayLabel.isNotEmpty())
+                            Chip(e.displayLabel, if (e.isWork) WORK_GREEN else LEAVE_RED, false) {}
+                        if (e.otMinutes > 0) Text("  OT +${fmtHours(e.otMinutes)}",
+                            color = OT_ORANGE, fontSize = 13.sp)
+                    }
+                    if (e.note.isNotEmpty()) Text(e.note, color = t.muted, fontSize = 13.sp)
+                    if (e.holidayName.isNotEmpty())
+                        Text(e.holidayName, color = LEAVE_RED, fontSize = 13.sp)
+                }
+            }
+            item { Spacer(Modifier.height(16.dp)) }
+        }
     }
 }

@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -47,6 +48,7 @@ import java.time.YearMonth
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching { enableEdgeToEdge() } // 全屏繪製，內容用 statusBarsPadding 避開狀態欄
         // 崩潰留痕：寫 last-crash.txt 後交回系統（不吞崩潰，便於下次定位）
         runCatching {
             val prev = Thread.getDefaultUncaughtExceptionHandler()
@@ -66,7 +68,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, SHIFTS, LEAVE_AL, LEAVE_SL, COMP, OT, SUMMARY, PREDICT, SETTINGS }
+enum class Screen { HOME, SHIFTS, LEAVE_AL, LEAVE_SL, COMP, OT, SUMMARY, PREDICT, SETTINGS, STATS, SEARCH }
 
 class AppState {
     var loggedIn by mutableStateOf(Store.token.isNotEmpty())
@@ -86,6 +88,9 @@ class AppState {
     var brushShift by mutableStateOf<Shift?>(null)
     var brushSystem by mutableStateOf<String?>(null)
     var brushCount by mutableStateOf(0)
+    var brushClear by mutableStateOf(false)
+    // 本次批量會話首次觸碰日期的原值快照（date->prev JSON），取消本次批量時恢復
+    val brushUndo = mutableMapOf<String, JsonObject>()
     val scale: Float get() = when (displaySize) { "small" -> 0.9f; "large" -> 1.12f; else -> 1f }
     val settings: JsonObject get() = me?.o("settings") ?: JsonObject()
 }
@@ -147,6 +152,7 @@ fun AppRoot() {
 
     GengLiTheme(st.theme) {
         Surface(Modifier.fillMaxSize(), color = st.theme.bg) {
+          Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             if (!st.loggedIn) {
                 LoginScreen(onDone = { st.loggedIn = true })
             } else when (st.screen) {
@@ -157,6 +163,7 @@ fun AppRoot() {
                 else -> SubScreen(st, onBack = { st.screen = Screen.HOME },
                     onReload = { scope.launch { loadAll() } }, toast = ::toast)
             }
+          }
         }
     }
 }
@@ -257,10 +264,39 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
     fun brushTap(date: LocalDate) {
         val body = JsonObject().apply {
             add("dates", JsonArray().apply { add(date.toString()) })
-            st.brushShift?.let { addProperty("shiftId", it.id) }
-            st.brushSystem?.let { addProperty("systemCode", it) }
+            if (st.brushClear) addProperty("clear", true)
+            else {
+                st.brushShift?.let { addProperty("shiftId", it.id) }
+                st.brushSystem?.let { addProperty("systemCode", it) }
+            }
         }
-        scope.launch { val on = Api.write("POST", "/api/roster/batch", body); st.brushCount++; afterWrite(on) }
+        scope.launch {
+            try {
+                val r = Api.call("POST", "/api/roster/batch", body)
+                val prev = r.a("prev").objects().firstOrNull()
+                if (prev != null && date.toString() !in st.brushUndo)
+                    st.brushUndo[date.toString()] = prev
+                st.brushCount++; afterWrite(true)
+            } catch (e: OfflineException) {
+                Api.write("POST", "/api/roster/batch", body) // 入離線隊列（撤銷需聯網）
+                st.brushCount++; afterWrite(false)
+            } catch (e: Exception) { toast(e.message ?: "批量失敗") }
+        }
+    }
+    fun cancelBrush() {
+        val rows = st.brushUndo.values.toList()
+        st.brushMode = false; st.brushCount = 0; st.brushUndo.clear()
+        if (rows.isEmpty()) { toast("已取消本次批量"); return }
+        scope.launch {
+            try {
+                val body = JsonObject().apply {
+                    add("rows", JsonArray().apply { rows.forEach { add(it) } })
+                }
+                Api.call("POST", "/api/roster/restore-days", body)
+                toast("已取消本次批量，恢復 ${rows.size} 天原值")
+                onReload()
+            } catch (e: Exception) { toast("恢復失敗：${e.message ?: "網絡錯誤"}") }
+        }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -284,15 +320,18 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
                     IconButton(onClick = { onMonth(st.month.minusMonths(1)) }) { Text("‹", fontSize = 26.sp, color = t.text) }
                     IconButton(onClick = { onMonth(st.month.plusMonths(1)) }) { Text("›", fontSize = 26.sp, color = t.text) }
                     IconButton(onClick = {
-                        st.brushMode = !st.brushMode; st.brushCount = 0
-                        if (st.brushMode && st.brushShift == null && st.brushSystem == null)
+                        st.brushMode = !st.brushMode; st.brushCount = 0; st.brushUndo.clear()
+                        if (st.brushMode && !st.brushClear && st.brushShift == null && st.brushSystem == null)
                             st.brushShift = st.shifts.firstOrNull { it.kind == "work" }
                     }) { Icon(if (st.brushMode) Icons.Default.Check else Icons.Default.Add, "批量排班", tint = t.text) }
                     IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.Menu, "菜單", tint = t.text) }
                 }
-                if (st.brushMode) BrushBar(st) {
-                    st.brushMode = false; toast("批量排班完成，共填 ${st.brushCount} 天")
-                }
+                if (st.brushMode) BrushBar(st,
+                    onDone = {
+                        st.brushMode = false; st.brushUndo.clear()
+                        toast("批量排班完成，共處理 ${st.brushCount} 天"); st.brushCount = 0
+                    },
+                    onCancel = { cancelBrush() })
                 // 星期行
                 Row(Modifier.fillMaxWidth()) {
                     WEEK.forEachIndexed { idx, w ->
@@ -409,15 +448,17 @@ fun InfoCard(mod: Modifier, title: String, value: String, frac: Float, color: Co
 }
 
 @Composable
-fun BrushBar(st: AppState, onDone: () -> Unit) {
+fun BrushBar(st: AppState, onDone: () -> Unit, onCancel: () -> Unit) {
     val t = LocalTheme.current
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(t.surface)
             .border(1.dp, t.accent, RoundedCornerShape(14.dp)).padding(10.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("批量排班：選刷子後連續點日期（已填 ${st.brushCount} 天）",
+            Text("批量排班：選刷子後連續點日期（已處理 ${st.brushCount} 天）",
                 color = t.text, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            if (st.brushCount > 0)
+                TextButton(onClick = onCancel) { Text("取消本次批量", color = LEAVE_RED) }
             Button(onClick = onDone, shape = RoundedCornerShape(10.dp)) { Text("完成") }
         }
         Spacer(Modifier.height(8.dp))
@@ -425,13 +466,16 @@ fun BrushBar(st: AppState, onDone: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.heightIn(max = 150.dp)) {
             items(st.shifts) { s ->
                 val sel = st.brushShift?.id == s.id
-                Chip(s.label, if (s.kind == "leave") LEAVE_RED else WORK_GREEN, sel) {
-                    st.brushShift = s; st.brushSystem = null
+                Chip(s.label, if (s.kind == "leave") LEAVE_RED else WORK_GREEN, sel && !st.brushClear) {
+                    st.brushShift = s; st.brushSystem = null; st.brushClear = false
                 }
             }
             items(SYSTEM_TYPES) { (code, label) ->
-                Chip(label, LEAVE_RED, st.brushSystem == code) { st.brushSystem = code; st.brushShift = null }
+                Chip(label, LEAVE_RED, st.brushSystem == code && !st.brushClear) {
+                    st.brushSystem = code; st.brushShift = null; st.brushClear = false
+                }
             }
+            item { Chip("🗑 批量清除", Color(0xFF374151), st.brushClear) { st.brushClear = true } }
         }
     }
     Spacer(Modifier.height(6.dp))
@@ -464,11 +508,14 @@ fun CalendarGrid(st: AppState, onTap: (LocalDate) -> Unit) {
     }
     val cellH = (96 * st.scale).dp
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        for (row in 0 until 6) {
+        val rows = (startOffset + st.month.lengthOfMonth() + 6) / 7
+        for (row in 0 until rows) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for (col in 0 until 7) {
                     val date = gridStart.plusDays((row * 7 + col).toLong())
-                    DayCell(st, date, date.month == st.month.month, inWarnWeek(date), cellH, Modifier.weight(1f)) { onTap(date) }
+                    val inMonth = YearMonth.from(date) == st.month
+                    if (!inMonth) Box(Modifier.weight(1f).height(cellH)) // 上下月留空，不顯示日期/班次
+                    else DayCell(st, date, true, inWarnWeek(date), cellH, Modifier.weight(1f)) { onTap(date) }
                 }
             }
         }
@@ -501,8 +548,6 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
                 Box(Modifier.clip(CircleShape).background(t.accent).padding(horizontal = 5.dp, vertical = 1.dp)) {
                     Text("${date.dayOfMonth}", color = t.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
-                Text("今天", color = t.accent, fontSize = 9.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 2.dp))
             } else {
                 Text("${date.dayOfMonth}", fontSize = 12.sp,
                     color = when {
@@ -585,7 +630,7 @@ fun MonthPicker(current: YearMonth, onPick: (YearMonth) -> Unit, onDismiss: () -
                             .clickable { onPick(ym) },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("${m}月" + if (isCur) " ·本月" else "",
+                        Text("${m}月",
                             color = if (sel) LocalTheme.current.onAccent else LocalTheme.current.text,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
                     }
