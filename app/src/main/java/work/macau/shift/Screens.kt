@@ -1,6 +1,21 @@
 package work.macau.shift
 
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.TimePickerDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Base64
+import androidx.core.content.FileProvider
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,8 +38,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.google.gson.JsonArray
+import com.google.gson.JsonNull
 import com.google.gson.JsonObject
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.time.LocalDate
 import java.time.YearMonth
 
@@ -246,12 +267,6 @@ fun MenuSheet(st: AppState, close: () -> Unit, toast: (String) -> Unit) {
         runCatching { ctx.startActivity(android.content.Intent.createChooser(send, "分享 CSV")) }
             .onFailure { toast("沒有可分享的應用") }
     }
-    fun openWebImport() {
-        val url = Store.server.trimEnd('/') + "/"
-        val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-        runCatching { ctx.startActivity(i); toast("在網站菜單選「截圖導入」上傳更紙") }
-            .onFailure { toast("打不開瀏覽器") }
-    }
     val scope = rememberCoroutineScope()
     Column(Modifier.padding(horizontal = 18.dp).verticalScroll(rememberScrollState())) {
         Text("更曆 Shift Calendar", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = t.text)
@@ -286,9 +301,12 @@ fun MenuSheet(st: AppState, close: () -> Unit, toast: (String) -> Unit) {
         if (st.settings.b("casinoEnabled") && st.settings.b("casinoPredictEnabled"))
             item("🎰", "班次預測") { st.screen = Screen.PREDICT }
         item("📤", "導出本月 CSV 分享") { exportMonthCsv(st) }
-        item("📷", "截圖導入（網站）") { openWebImport() }
+        item("💾", "備份與還原") { st.screen = Screen.BACKUP }
+        group("導入")
+        item("📷", "截圖導入班表") { st.screen = Screen.IMPORT }
+        item("🗓", "假期表導入") { st.screen = Screen.HOLIDAY_IMPORT }
         group("系統")
-        item("🎨", "主題", st.theme.name) { st.screen = Screen.SETTINGS }
+        item("🎨", "主題", st.theme.name) { st.screen = Screen.THEMES }
         item("⚙️", "設置") { st.screen = Screen.SETTINGS }
         if (st.me?.b("isAdmin") == true) {
             val open = st.me?.b("registrationOpen") ?: false
@@ -318,6 +336,7 @@ fun SubScreen(st: AppState, onBack: () -> Unit, onReload: () -> Unit, toast: (St
         Screen.COMP -> "補假賬本"; Screen.OT -> "OT 明細"; Screen.SUMMARY -> "月度總結"
         Screen.PREDICT -> "班次預測"; Screen.SETTINGS -> "設置"; Screen.HOME -> ""
         Screen.STATS -> "月度統計"; Screen.SEARCH -> "搜索排班/備註"
+        Screen.THEMES -> "主題"; Screen.IMPORT -> "截圖導入班表"; Screen.HOLIDAY_IMPORT -> "假期表導入"; Screen.BACKUP -> "備份與還原"
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -335,6 +354,10 @@ fun SubScreen(st: AppState, onBack: () -> Unit, onReload: () -> Unit, toast: (St
             Screen.SETTINGS -> SettingsScreen(st, onReload, toast)
             Screen.STATS -> StatsScreen(st)
             Screen.SEARCH -> SearchScreen(st)
+            Screen.THEMES -> ThemesScreen(st, onReload, toast)
+            Screen.IMPORT -> ImportScreen(st, onReload, onBack, toast)
+            Screen.HOLIDAY_IMPORT -> HolidayImportScreen(st, onReload, onBack, toast)
+            Screen.BACKUP -> BackupScreen(st, onReload, toast)
             Screen.HOME -> {}
         }
     }
@@ -761,32 +784,9 @@ fun SettingsScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) 
     Column(Modifier.padding(horizontal = 14.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         CardBox {
-            Text("主題", fontWeight = FontWeight.SemiBold, color = t.text)
-            Spacer(Modifier.height(8.dp))
-            LazyVerticalGrid(GridCells.Adaptive(96.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.heightIn(max = 220.dp)) {
-                items(THEMES) { th ->
-                    Column(
-                        Modifier.clip(RoundedCornerShape(12.dp)).background(th.bg)
-                            .border(if (st.theme.id == th.id) 2.5.dp else 1.dp,
-                                if (st.theme.id == th.id) th.accent else th.border, RoundedCornerShape(12.dp))
-                            .clickable {
-                                st.theme = th; Store.themeId = th.id
-                                patch(JsonObject().apply { addProperty("theme", th.id) }, "主題已保存")
-                            }.padding(10.dp)
-                    ) {
-                        Row {
-                            Box(Modifier.size(16.dp).clip(RoundedCornerShape(99.dp)).background(WORK_GREEN))
-                            Spacer(Modifier.width(4.dp))
-                            Box(Modifier.size(16.dp).clip(RoundedCornerShape(99.dp)).background(LEAVE_RED))
-                        }
-                        Text(th.name + if (st.theme.id == th.id) " ✓" else "", color = th.text, fontSize = 12.sp,
-                            modifier = Modifier.padding(top = 6.dp))
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
             Text("顯示大小", fontWeight = FontWeight.SemiBold, color = t.text)
+            Text("主題在菜單「🎨 主題」獨立頁選擇（共 ${THEMES.size} 套）",
+                color = t.muted, fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 6.dp)) {
                 listOf("small" to "小", "standard" to "標準", "large" to "大").forEach { (v, l) ->
                     FilterChip(selected = st.displaySize == v, onClick = {
@@ -820,10 +820,21 @@ fun SettingsScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) 
         CardBox {
             Text("⏰ 本地提醒（此手機）", fontWeight = FontWeight.SemiBold, color = t.text)
             var shiftOn by remember { mutableStateOf(Store.notifyShift) }
-            var lead by remember { mutableStateOf(Store.notifyLeadHours.toString()) }
+            var leadList by remember { mutableStateOf(Store.notifyLeadHoursList) }
             var clockOn by remember { mutableStateOf(Store.notifyClock) }
             var inAdv by remember { mutableStateOf(Store.clockInAdvance.toString()) }
-            var outAfter by remember { mutableStateOf(Store.clockOutAfter.toString()) }
+            var outMode by remember { mutableStateOf(Store.clockOutMode) }
+            var outMins by remember { mutableStateOf(Store.clockOutMinutes.toString()) }
+            var statusTick by remember { mutableStateOf(0) }
+            fun openSettings(intent: Intent, failMsg: String) {
+                runCatching { ctx.startActivity(intent) }
+                    .onFailure {
+                        runCatching {
+                            ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + ctx.packageName)))
+                        }.onFailure { toast(failMsg) }
+                    }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("班次提醒", color = t.text, modifier = Modifier.weight(1f))
                 Switch(checked = shiftOn, onCheckedChange = {
@@ -831,11 +842,24 @@ fun SettingsScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) 
                 })
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("提前（小時）", color = t.text, modifier = Modifier.weight(1f))
-                OutlinedTextField(lead, { lead = it }, modifier = Modifier.width(90.dp), singleLine = true)
+                Column(Modifier.weight(1f)) {
+                    Text("提前（小時，可多個）", color = t.text)
+                    Text("逗號分隔，如 24,1 = 提前24小時、1小時各一次（0–168）",
+                        color = t.muted, fontSize = 12.sp)
+                }
+                OutlinedTextField(leadList, { leadList = it }, modifier = Modifier.width(110.dp), singleLine = true)
                 TextButton(onClick = {
-                    Store.notifyLeadHours = lead.toIntOrNull()?.coerceIn(0, 168) ?: 24
-                    Notify.reschedule(ctx); toast("✓ 已保存")
+                    val parts = leadList.split(Regex("[,，\\s]+")).filter { it.isNotBlank() }
+                    val nums = parts.map { it.toIntOrNull() }
+                    if (parts.isEmpty() || nums.any { n -> n?.let { it !in 0..168 } ?: true }) {
+                        toast("提前小時須為 0–168 的數字，多個用逗號分隔，如 24,1")
+                    } else {
+                        val clean = nums.filterNotNull().distinct().take(8)
+                        leadList = clean.joinToString(",")
+                        Store.notifyLeadHoursList = leadList
+                        Store.notifyLeadHours = clean.first()
+                        Notify.reschedule(ctx); toast("✓ 已保存")
+                    }
                 }) { Text("保存") }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -849,18 +873,83 @@ fun SettingsScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) 
                 OutlinedTextField(inAdv, { inAdv = it }, modifier = Modifier.width(90.dp), singleLine = true)
                 TextButton(onClick = {
                     Store.clockInAdvance = inAdv.toIntOrNull()?.coerceIn(0, 720) ?: 10
+                    inAdv = Store.clockInAdvance.toString()
                     Notify.reschedule(ctx); toast("✓ 已保存")
                 }) { Text("保存") }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("下班後（分鐘）", color = t.text, modifier = Modifier.weight(1f))
-                OutlinedTextField(outAfter, { outAfter = it }, modifier = Modifier.width(90.dp), singleLine = true)
+                Text("下班提醒", color = t.text, modifier = Modifier.weight(1f))
+                listOf("before" to "下班前", "after" to "下班後").forEach { (v, l) ->
+                    FilterChip(selected = outMode == v, onClick = {
+                        outMode = v; Store.clockOutMode = v
+                        Notify.reschedule(ctx); toast("✓ 已保存")
+                    }, label = { Text(l) }, modifier = Modifier.padding(start = 6.dp))
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (outMode == "before") "下班前（分鐘）" else "下班後（分鐘）",
+                    color = t.text, modifier = Modifier.weight(1f))
+                OutlinedTextField(outMins, { outMins = it }, modifier = Modifier.width(90.dp), singleLine = true)
                 TextButton(onClick = {
-                    Store.clockOutAfter = outAfter.toIntOrNull()?.coerceIn(0, 720) ?: 1
+                    Store.clockOutMinutes = outMins.toIntOrNull()?.coerceIn(0, 720) ?: 1
+                    Store.clockOutAfter = Store.clockOutMinutes
+                    outMins = Store.clockOutMinutes.toString()
                     Notify.reschedule(ctx); toast("✓ 已保存")
                 }) { Text("保存") }
             }
-            Text("需允許通知權限；部分手機需把更曆加入電池白名單/自啟動，提醒才準時。",
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = {
+                Notify.test(ctx); toast("已發送測試通知，請查看通知欄")
+            }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                Text("🔔 發送測試通知")
+            }
+            Spacer(Modifier.height(8.dp))
+            // 權限狀態（statusTick 變化時重讀；從系統設置返回後點「刷新狀態」）
+            val tick = statusTick
+            val notifGranted = runCatching {
+                val permOk = Build.VERSION.SDK_INT < 33 ||
+                    ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                        PackageManager.PERMISSION_GRANTED
+                val nm = ctx.getSystemService(NotificationManager::class.java)
+                permOk && (nm?.areNotificationsEnabled() ?: false)
+            }.getOrDefault(false)
+            val exactOk = runCatching {
+                Build.VERSION.SDK_INT < 31 ||
+                    (ctx.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() ?: false)
+            }.getOrDefault(false)
+            val batteryOk = runCatching {
+                ctx.getSystemService(PowerManager::class.java)
+                    ?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
+            }.getOrDefault(false)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("通知權限：${if (notifGranted) "已允許 ✓" else "未允許 ✗"}",
+                    color = if (notifGranted) WORK_GREEN else LEAVE_RED,
+                    fontSize = 13.sp, modifier = Modifier.weight(1f))
+                if (!notifGranted) TextButton(onClick = {
+                    openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName), "打不開通知設置")
+                }) { Text("去開啟") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("精確鬧鐘：${if (exactOk) "已允許 ✓" else "未允許（提醒可能延遲）"}",
+                    color = if (exactOk) WORK_GREEN else OT_ORANGE,
+                    fontSize = 13.sp, modifier = Modifier.weight(1f))
+                if (!exactOk && Build.VERSION.SDK_INT >= 31) TextButton(onClick = {
+                    openSettings(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                        Uri.parse("package:" + ctx.packageName)), "打不開精確鬧鐘設置")
+                }) { Text("去開啟") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("電池白名單：${if (batteryOk) "已加入 ✓" else "未加入（可能被系統殺掉）"}",
+                    color = if (batteryOk) WORK_GREEN else OT_ORANGE,
+                    fontSize = 13.sp, modifier = Modifier.weight(1f))
+                if (!batteryOk) TextButton(onClick = {
+                    openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        "打不開電池設置")
+                }) { Text("去設置") }
+            }
+            TextButton(onClick = { statusTick = tick + 1 }) { Text("↻ 刷新狀態") }
+            Text("部分手機（小米/OPPO 等）還需在系統設置把更曆設為自啟動/允許後台運行，提醒才準時。",
                 color = t.muted, fontSize = 12.sp)
         }
         CardBox {
@@ -998,5 +1087,689 @@ fun SearchScreen(st: AppState) {
             }
             item { Spacer(Modifier.height(16.dp)) }
         }
+    }
+}
+
+
+// ---------- 主題獨立頁（18 套，與網站一致） ----------
+@Composable
+fun ThemesScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) {
+    val t = LocalTheme.current
+    val scope = rememberCoroutineScope()
+    Column(Modifier.padding(horizontal = 14.dp)) {
+        Text("共 ${THEMES.size} 套，點選即時生效並保存到賬號；上班綠、放假紅不隨主題變。",
+            color = t.muted, fontSize = 13.sp)
+        Spacer(Modifier.height(10.dp))
+        LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+            items(THEMES) { th ->
+                val sel = st.theme.id == th.id
+                Column(
+                    Modifier.clip(RoundedCornerShape(14.dp)).background(th.bg)
+                        .border(if (sel) 2.5.dp else 1.dp,
+                            if (sel) th.accent else th.border, RoundedCornerShape(14.dp))
+                        .clickable {
+                            st.theme = th; Store.themeId = th.id
+                            scope.launch {
+                                val on = Api.write("PATCH", "/api/me/settings",
+                                    JsonObject().apply { addProperty("theme", th.id) })
+                                toast(if (on) "✓ 主題已保存：${th.name}" else "已離線保存，聯網後同步")
+                                onReload()
+                            }
+                        }.padding(12.dp)
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(10.dp))
+                            .background(androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                listOf(th.cardA, th.cardB)))
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row {
+                        Box(Modifier.size(16.dp).clip(RoundedCornerShape(99.dp)).background(WORK_GREEN))
+                        Spacer(Modifier.width(4.dp))
+                        Box(Modifier.size(16.dp).clip(RoundedCornerShape(99.dp)).background(LEAVE_RED))
+                        Spacer(Modifier.width(4.dp))
+                        Box(Modifier.size(16.dp).clip(RoundedCornerShape(99.dp)).background(th.accent))
+                    }
+                    Text(th.name + if (sel) " ✓" else "", color = th.text, fontSize = 13.sp,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                        modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+            item { Spacer(Modifier.height(20.dp)) }
+        }
+    }
+}
+
+// ---------- App 內導入：選圖讀取/壓縮 ----------
+/** 讀相冊圖片 -> (base64, mime)。大圖縮到最長邊 1600、JPEG 80；小圖原樣。失敗拋異常由呼叫方顯示。 */
+suspend fun readImageBase64(ctx: android.content.Context, uri: Uri): Pair<String, String> =
+    withContext(Dispatchers.IO) {
+        val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw Exception("讀不到所選圖片，請換一張")
+        val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull() ?: "image/jpeg"
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        if (maxDim in 1..1600 && bytes.size <= 2_000_000) {
+            return@withContext Base64.encodeToString(bytes, Base64.NO_WRAP) to mime
+        }
+        var sample = 1
+        while (maxDim / sample > 3200) sample *= 2
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: throw Exception("圖片格式無法解析，請換一張（JPG/PNG）")
+        val longEdge = maxOf(bmp.width, bmp.height)
+        val scaled = if (longEdge > 1600) {
+            val r = 1600f / longEdge
+            Bitmap.createScaledBitmap(bmp, (bmp.width * r).toInt().coerceAtLeast(1),
+                (bmp.height * r).toInt().coerceAtLeast(1), true)
+        } else bmp
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        if (scaled !== bmp) runCatching { scaled.recycle() }
+        runCatching { bmp.recycle() }
+        Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP) to "image/jpeg"
+    }
+
+class ImportRow(j: JsonObject) {
+    var date by mutableStateOf(j.s("date"))
+    var label by mutableStateOf(j.s("label"))
+    val match: String = j.s("match", "new").ifEmpty { "new" }
+    val shiftId: Long? =
+        if (j.has("shiftId") && !j.get("shiftId").isJsonNull) j.d("shiftId").toLong() else null
+    val systemCode: String = j.s("systemCode")
+    val leaveCode: String = j.s("leaveCode")
+    val leaveDesc: String = j.s("leaveDesc")
+    val noteAppend: String = j.s("noteAppend")
+    var startTime by mutableStateOf(j.s("startTime"))
+    var endTime by mutableStateOf(j.s("endTime"))
+    var action by mutableStateOf(j.s("action")) // unknown-leave: label/map/skip
+    var mapTo by mutableStateOf(j.s("mapTo", "COMP").ifEmpty { "COMP" })
+}
+
+@Composable
+fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: (String) -> Unit) {
+    val t = LocalTheme.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var rows by remember { mutableStateOf<List<ImportRow>>(emptyList()) }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true; error = ""; status = "識別中…（約需十幾秒）"
+        scope.launch {
+            try {
+                val (b64, mime) = readImageBase64(ctx, uri)
+                val r = Api.call("POST", "/api/import/screenshot", JsonObject().apply {
+                    addProperty("imageBase64", b64); addProperty("mime", mime)
+                    addProperty("month", st.month.toString())
+                }, timeoutMs = 120_000)
+                rows = r.a("items").objects().map { ImportRow(it) }
+                status = "識別出 ${rows.size} 天，請核對後確認保存" +
+                    if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
+                if (rows.isEmpty()) error = "沒識別出排班，請換一張更清晰的截圖"
+            } catch (e: Exception) {
+                error = e.message ?: "識別失敗"; status = ""
+            } finally { busy = false }
+        }
+    }
+
+    fun confirm() {
+        val items = rows
+        if (items.isEmpty()) { toast("先選截圖識別"); return }
+        val badDate = items.firstOrNull {
+            !it.date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) ||
+                runCatching { LocalDate.parse(it.date) }.isFailure
+        }
+        if (badDate != null) { error = "日期格式錯誤：${badDate.date}（須 YYYY-MM-DD）"; return }
+        val unhandled = items.filter { it.match == "unknown-leave" && it.action.isEmpty() }
+        if (unhandled.isNotEmpty()) {
+            error = "有 ${unhandled.size} 天是未知假期代碼（" +
+                unhandled.map { it.leaveCode }.distinct().joinToString("、") +
+                "），請逐行選生成標籤／歸類系統／跳過後再保存"
+            return
+        }
+        val newLabels = items.filter { it.match == "new" }.map { it.label.trim() }.distinct()
+        if (newLabels.any { it.isEmpty() }) { error = "新班次標籤不能為空"; return }
+        for (label in newLabels) {
+            val sample = items.firstOrNull {
+                it.match == "new" && it.label.trim() == label &&
+                    it.startTime.isNotEmpty() && it.endTime.isNotEmpty()
+            }
+            if (sample == null) { error = "新班次「$label」請先填開始和結束時間"; return }
+        }
+        busy = true; error = ""
+        scope.launch {
+            try {
+                // 新班次先創建（用預覽里的時間）
+                val created = mutableMapOf<String, Long>()
+                for (label in newLabels) {
+                    val sample = items.first {
+                        it.match == "new" && it.label.trim() == label &&
+                            it.startTime.isNotEmpty() && it.endTime.isNotEmpty()
+                    }
+                    val s = Api.call("POST", "/api/shifts", JsonObject().apply {
+                        addProperty("label", label); addProperty("name", label)
+                        addProperty("startTime", sample.startTime); addProperty("endTime", sample.endTime)
+                        addProperty("breakMinutes", 60)
+                    })
+                    val id = s.d("id").toLong()
+                    if (id <= 0) throw Exception("創建班次「$label」失敗：服務器未返回 id")
+                    created[label] = id
+                }
+                // 未知假期代碼選「生成標籤」：建自定義放假類型（紅色，下次自動匹配）
+                val leaveCreated = mutableMapOf<String, Long>()
+                for (it in items.filter { x -> x.match == "unknown-leave" && x.action == "label" }) {
+                    if (leaveCreated.containsKey(it.leaveCode)) continue
+                    val s = Api.call("POST", "/api/shifts", JsonObject().apply {
+                        addProperty("label", it.leaveCode)
+                        addProperty("name", it.leaveDesc.ifEmpty { it.leaveCode })
+                        addProperty("kind", "leave")
+                    })
+                    val id = s.d("id").toLong()
+                    if (id <= 0) throw Exception("創建放假標籤「${it.leaveCode}」失敗：服務器未返回 id")
+                    leaveCreated[it.leaveCode] = id
+                }
+                var saved = 0; var skipped = 0
+                for (it in items) {
+                    if (it.match == "unknown-leave" && it.action == "skip") { skipped++; continue }
+                    val shiftId: Long? = when {
+                        it.match == "shift" -> it.shiftId
+                        it.match == "new" -> created[it.label.trim()]
+                        it.match == "unknown-leave" && it.action == "label" -> leaveCreated[it.leaveCode]
+                        else -> null
+                    }
+                    val systemCode = when {
+                        it.match == "system" -> it.systemCode
+                        it.match == "unknown-leave" && it.action == "map" -> it.mapTo
+                        else -> ""
+                    }
+                    Api.call("PUT", "/api/roster/day", JsonObject().apply {
+                        addProperty("date", it.date)
+                        if (shiftId != null) addProperty("shiftId", shiftId)
+                        else add("shiftId", JsonNull.INSTANCE)
+                        addProperty("systemCode", systemCode)
+                        addProperty("noteAppend", it.noteAppend.ifEmpty {
+                            if (systemCode == "COMP" && it.leaveCode.isNotEmpty()) it.leaveCode else ""
+                        })
+                    })
+                    saved++
+                }
+                toast("✓ 已保存 $saved 天排班" + if (skipped > 0) "，跳過 $skipped 天" else "")
+                rows = emptyList(); status = ""
+                onReload(); goHome()
+            } catch (e: Exception) {
+                error = e.message ?: "保存失敗"
+            } finally { busy = false }
+        }
+    }
+
+    LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            CardBox {
+                Text("從相冊選排班截圖（MyDuty 月曆 / 更紙週列表），AI 識別後逐行核對再保存。",
+                    color = t.muted, fontSize = 13.sp)
+                Text("當前瀏覽月份 ${st.month.year}年${st.month.monthValue}月（截圖標題不清時作提示）",
+                    color = t.muted, fontSize = 12.sp)
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { runCatching { picker.launch("image/*") }
+                        .onFailure { error = "打不開相冊：${it.message ?: ""}" } },
+                    enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text(if (busy) "處理中…" else "📷 從相冊選截圖")
+                }
+                if (status.isNotEmpty()) Text(status, color = t.text, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 8.dp))
+                if (error.isNotEmpty()) Text(error, color = LEAVE_RED, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+        items(rows) { row ->
+            CardBox {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(row.date, { row.date = it }, label = { Text("日期") },
+                        singleLine = true, modifier = Modifier.weight(1.15f))
+                    OutlinedTextField(row.label, { row.label = it }, label = { Text("標籤") },
+                        singleLine = true, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { rows = rows.filter { it !== row } }) {
+                        Text("刪除", color = LEAVE_RED)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(when (row.match) {
+                    "system" -> "✓ 系統類型（${row.systemCode}）"
+                    "shift" -> "✓ 已有班次"
+                    "unknown-leave" -> "⚠ 未知假期代碼 ${row.leaveCode}" +
+                        if (row.leaveDesc.isNotEmpty()) "（${row.leaveDesc}）" else ""
+                    else -> "＋ 新班次（保存時自動創建）"
+                }, color = if (row.match == "unknown-leave") LEAVE_RED else t.muted, fontSize = 12.sp)
+                if (row.match == "new") {
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TimeField("開始", row.startTime, { row.startTime = it }, Modifier.weight(1f))
+                        TimeField("結束", row.endTime, { row.endTime = it }, Modifier.weight(1f))
+                    }
+                }
+                if (row.match == "unknown-leave") {
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("label" to "生成標籤", "map" to "歸類系統", "skip" to "跳過")
+                            .forEach { (v, l) ->
+                                FilterChip(selected = row.action == v, onClick = {
+                                    // 同代碼多行一併套用同一選擇
+                                    rows.filter { it.match == "unknown-leave" &&
+                                        it.leaveCode == row.leaveCode }
+                                        .forEach { it.action = v; it.mapTo = row.mapTo }
+                                }, label = { Text(l) })
+                            }
+                    }
+                    if (row.action == "map") {
+                        Spacer(Modifier.height(6.dp))
+                        SYSTEM_TYPES.chunked(3).forEach { chunk ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                chunk.forEach { (code, label) ->
+                                    FilterChip(selected = row.mapTo == code, onClick = {
+                                        rows.filter { it.match == "unknown-leave" &&
+                                            it.leaveCode == row.leaveCode }
+                                            .forEach { it.mapTo = code }
+                                    }, label = { Text(label) })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (rows.isNotEmpty()) item {
+            Button(onClick = { confirm() }, enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(12.dp)) {
+                Text(if (busy) "保存中…" else "確認保存 ${rows.size} 天")
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+class HolidayRow(j: JsonObject) {
+    var date by mutableStateOf(j.s("date"))
+    var name by mutableStateOf(j.s("name"))
+    var kind by mutableStateOf(j.s("kind", "BANK").ifEmpty { "BANK" })
+    val suspect: Boolean = j.b("suspect")
+    val reason: String = j.s("reason")
+}
+
+@Composable
+fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: (String) -> Unit) {
+    val t = LocalTheme.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var rows by remember { mutableStateOf<List<HolidayRow>>(emptyList()) }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true; error = ""; status = "識別中…（約需十幾秒）"
+        scope.launch {
+            try {
+                val (b64, mime) = readImageBase64(ctx, uri)
+                val r = Api.call("POST", "/api/my-holidays/import-ai", JsonObject().apply {
+                    addProperty("imageBase64", b64); addProperty("mime", mime)
+                }, timeoutMs = 120_000)
+                rows = r.a("items").objects().map { HolidayRow(it) }
+                    .sortedBy { it.date }
+                status = "識別出 ${rows.size} 天假期，請核對後確認保存" +
+                    if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
+                if (rows.isEmpty()) error = "沒識別出假期表，請換一張更清晰的圖片"
+            } catch (e: Exception) {
+                error = e.message ?: "識別失敗"; status = ""
+            } finally { busy = false }
+        }
+    }
+
+    fun confirm() {
+        val items = rows
+        if (items.isEmpty()) { toast("先選假期表圖片識別"); return }
+        val bad = items.firstOrNull {
+            !it.date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) ||
+                runCatching { LocalDate.parse(it.date) }.isFailure || it.name.isBlank()
+        }
+        if (bad != null) { error = "有行日期格式錯誤或名稱為空：${bad.date} ${bad.name}"; return }
+        busy = true; error = ""
+        scope.launch {
+            try {
+                val r = Api.call("PUT", "/api/my-holidays", JsonObject().apply {
+                    add("items", JsonArray().apply {
+                        items.forEach { row ->
+                            add(JsonObject().apply {
+                                addProperty("date", row.date)
+                                addProperty("name", row.name.trim())
+                                addProperty("kind", row.kind)
+                            })
+                        }
+                    })
+                    addProperty("source", "app-ai")
+                })
+                toast("✓ 已保存 ${r.i("count", items.size)} 天假期到你的個人假期表")
+                rows = emptyList(); status = ""
+                onReload(); goHome()
+            } catch (e: Exception) {
+                error = e.message ?: "保存失敗"
+            } finally { busy = false }
+        }
+    }
+
+    LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            CardBox {
+                Text("從相冊選公司假期表圖片，AI 識別後逐行核對再保存到你的個人假期表（只影響你的賬號）。",
+                    color = t.muted, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Text("⚠ 保存將按年份整年覆蓋你的個人假期表：同年舊個人假期會被這份表取代，請核對完整再保存。",
+                    color = LEAVE_RED, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { runCatching { picker.launch("image/*") }
+                        .onFailure { error = "打不開相冊：${it.message ?: ""}" } },
+                    enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text(if (busy) "處理中…" else "🗓 從相冊選假期表")
+                }
+                if (status.isNotEmpty()) Text(status, color = t.text, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 8.dp))
+                if (error.isNotEmpty()) Text(error, color = LEAVE_RED, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+        items(rows) { row ->
+            CardBox {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(row.date, { row.date = it }, label = { Text("日期") },
+                        singleLine = true, modifier = Modifier.weight(1.15f))
+                    OutlinedTextField(row.name, { row.name = it }, label = { Text("名稱") },
+                        singleLine = true, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { rows = rows.filter { it !== row } }) {
+                        Text("刪除", color = LEAVE_RED)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("MH" to "MH 強制", "COMPANY" to "公司假", "BANK" to "銀行假")
+                        .forEach { (v, l) ->
+                            FilterChip(selected = row.kind == v, onClick = { row.kind = v },
+                                label = { Text(l) })
+                        }
+                }
+                if (row.suspect) Text("⚠ ${row.reason.ifEmpty { "星期與日期不符，請核對" }}",
+                    color = LEAVE_RED, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
+        if (rows.isNotEmpty()) item {
+            val years = rows.map { it.date.take(4) }.distinct().joinToString("、")
+            Button(onClick = { confirm() }, enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(12.dp)) {
+                Text(if (busy) "保存中…" else "確認保存（整年覆蓋 $years 個人表）")
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+// ---------- 備份與還原（與網站備份頁一致） ----------
+// 個人：POST /api/backup/export {password≥6} 返回加密 ZIP 文件流；
+//       POST /api/backup/import {password,dataBase64,mode:preview|merge|overwrite}
+// 管理員：POST /api/admin/full-backup/export {password 可選} 返回全站 ZIP 文件流；
+//       整站還原 App 不做（危險），去網站備份頁操作。
+/** 把備份 bytes 存 cacheDir 並經 FileProvider 分享；失敗拋出由調用方 runCatching 顯示 */
+fun shareBackupFile(ctx: android.content.Context, bytes: ByteArray, filename: String) {
+    val safe = filename.ifBlank { "gengli-backup.zip" }
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+    val file = File(ctx.cacheDir, safe)
+    file.writeBytes(bytes)
+    val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "application/zip"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, safe)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    ctx.startActivity(Intent.createChooser(send, "保存/分享備份 $safe"))
+}
+
+@Composable
+fun BackupScreen(st: AppState, onReload: () -> Unit, toast: (String) -> Unit) {
+    val t = LocalTheme.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pw by remember { mutableStateOf("") }
+    var fullPw by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+    var importBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var importName by remember { mutableStateOf("") }
+    var preview by remember { mutableStateOf<JsonObject?>(null) }
+    var importMode by remember { mutableStateOf("merge") }
+    var confirmOverwrite by remember { mutableStateOf(false) }
+    var backupList by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+
+    fun refreshList() {
+        scope.launch {
+            runCatching { backupList = Api.call("GET", "/api/backup/list").a("backups").objects() }
+        }
+    }
+    LaunchedEffect(Unit) { refreshList() }
+
+    fun exportPersonal() {
+        if (pw.length < 6) { error = "備份密碼至少6位"; return }
+        busy = "export"; error = ""; status = ""
+        scope.launch {
+            runCatching {
+                val (bytes, name) = Api.download("/api/backup/export",
+                    JsonObject().apply { addProperty("password", pw) })
+                shareBackupFile(ctx, bytes, name.ifBlank { "attendance-backup.zip" })
+                status = "備份已生成（加密 ZIP，${bytes.size} 字節），密碼請記好，丟失無法還原"
+                refreshList()
+            }.onFailure { error = it.message ?: "導出失敗" }
+            busy = ""
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = "pick"; error = ""; preview = null
+        scope.launch {
+            runCatching {
+                val bytes = withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw Exception("讀不到所選文件")
+                }
+                if (bytes.size > 50 * 1024 * 1024) throw Exception("文件太大（超過 50MB），不是個人備份？")
+                importBytes = bytes
+                importName = uri.lastPathSegment?.substringAfterLast('/') ?: "backup.zip"
+                status = "已選 $importName（${bytes.size} 字節），填密碼後點預覽"
+            }.onFailure { error = it.message ?: "讀取文件失敗"; importBytes = null; importName = "" }
+            busy = ""
+        }
+    }
+
+    fun importCall(mode: String) {
+        val bytes = importBytes
+        if (bytes == null) { error = "先選擇備份文件"; return }
+        if (pw.isEmpty()) { error = "填備份密碼（導出時設的密碼）"; return }
+        busy = "import-$mode"; error = ""
+        scope.launch {
+            runCatching {
+                val r = Api.call("POST", "/api/backup/import", JsonObject().apply {
+                    addProperty("password", pw)
+                    addProperty("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                    addProperty("mode", mode)
+                }, timeoutMs = 120_000)
+                if (mode == "preview") {
+                    preview = r
+                    status = "預覽已載入，請核對後選擇還原方式"
+                } else {
+                    val msg = "還原完成：導入 ${r.i("imported")} 天，跳過 ${r.i("skipped")} 天（還原前已自動備份）"
+                    toast("✓ $msg"); status = msg
+                    preview = null; importBytes = null; importName = ""
+                    refreshList(); onReload()
+                }
+            }.onFailure { error = it.message ?: "導入失敗" }
+            busy = ""
+        }
+    }
+
+    fun exportFull() {
+        if (fullPw.isNotEmpty() && fullPw.length < 6) {
+            error = "備份密碼至少6位（或留空不加密）"; return
+        }
+        busy = "full"; error = ""; status = ""
+        scope.launch {
+            runCatching {
+                val (bytes, name) = Api.download("/api/admin/full-backup/export",
+                    JsonObject().apply { addProperty("password", fullPw) }, timeoutMs = 120_000)
+                shareBackupFile(ctx, bytes, name.ifBlank { "gengli-full-backup.zip" })
+                status = "全站備份已生成（${bytes.size} 字節）" +
+                    if (fullPw.isNotEmpty()) "（已加密，密碼請記好）"
+                    else "（未加密，含全部用戶數據，請妥善保管）"
+                refreshList()
+            }.onFailure { error = it.message ?: "全站備份失敗" }
+            busy = ""
+        }
+    }
+
+    LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            if (error.isNotEmpty()) Text(error, color = LEAVE_RED, fontSize = 13.sp,
+                modifier = Modifier.padding(bottom = 6.dp))
+            if (status.isNotEmpty()) Text(status, color = t.text, fontSize = 13.sp,
+                modifier = Modifier.padding(bottom = 6.dp))
+            CardBox {
+                Text("💾 個人備份", color = t.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Text("含你的班次、排班、設置、提醒與個人假期表，AES-256-GCM 加密 ZIP。",
+                    color = t.muted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+                OutlinedTextField(pw, { pw = it }, label = { Text("備份密碼（至少6位，導出/導入共用）") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { exportPersonal() }, enabled = busy.isEmpty(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text(if (busy == "export") "導出中…" else "導出加密備份 ZIP 並分享")
+                }
+            }
+        }
+        item {
+            CardBox {
+                Text("📥 導入還原", color = t.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text(if (importName.isEmpty()) "未選擇備份文件（.zip）"
+                    else "已選：$importName（${importBytes?.size ?: 0} 字節）",
+                    color = t.muted, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = {
+                        runCatching { picker.launch("*/*") }
+                            .onFailure { error = "打不開文件選擇：${it.message ?: ""}" }
+                    }, enabled = busy.isEmpty(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text(if (busy == "pick") "讀取中…" else "選擇備份文件")
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { importCall("preview") },
+                    enabled = busy.isEmpty() && importBytes != null,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text(if (busy == "import-preview") "讀取中…" else "預覽備份內容")
+                }
+                preview?.let { pv ->
+                    Spacer(Modifier.height(10.dp))
+                    Text("備份於 ${pv.s("exportedAt")}：班次 ${pv.i("backupShifts")} 個、" +
+                        "排班 ${pv.i("backupRoster")} 天；當前班次 ${pv.i("currentShifts")} 個、" +
+                        "排班 ${pv.i("currentRoster")} 天",
+                        color = t.text, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(selected = importMode == "merge",
+                            onClick = { importMode = "merge" },
+                            label = { Text("合併（不覆蓋已有日期）") })
+                        FilterChip(selected = importMode == "overwrite",
+                            onClick = { importMode = "overwrite" },
+                            label = { Text("覆蓋還原") })
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = {
+                            if (importMode == "overwrite") confirmOverwrite = true
+                            else importCall("merge")
+                        }, enabled = busy.isEmpty(),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = if (importMode == "overwrite")
+                            ButtonDefaults.buttonColors(containerColor = LEAVE_RED)
+                        else ButtonDefaults.buttonColors()) {
+                        Text(when {
+                            busy.startsWith("import-") && busy != "import-preview" -> "還原中…"
+                            importMode == "overwrite" -> "覆蓋還原"
+                            else -> "合併還原"
+                        })
+                    }
+                }
+            }
+        }
+        if (st.me?.b("isAdmin") == true) item {
+            CardBox {
+                Text("👑 導出整站數據（管理員）", color = t.text, fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold)
+                Text("⚠ 含全部用戶、班次、排班、設置與總結的一致性數據庫副本，" +
+                    "包括密碼哈希與密鑰（SMTP/WebDAV/提醒渠道等），切勿外傳，強烈建議設密碼加密。",
+                    color = LEAVE_RED, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+                OutlinedTextField(fullPw, { fullPw = it },
+                    label = { Text("備份密碼（可選，留空不加密）") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { exportFull() }, enabled = busy.isEmpty(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text(if (busy == "full") "導出中…" else "導出整站數據 ZIP 並分享")
+                }
+                Text("整站還原不在 App 做（將覆蓋全站數據且需重啟容器生效），請去網站備份頁管理員區操作。",
+                    color = t.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+        if (backupList.isNotEmpty()) {
+            item {
+                Text("服務器備份記錄", color = t.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            }
+            items(backupList) { bk ->
+                CardBox {
+                    Text("${bk.s("createdAt")} · ${bk.s("kind")} · ${bk.i("size")} 字節",
+                        color = t.muted, fontSize = 13.sp)
+                }
+            }
+        }
+        item { Spacer(Modifier.height(20.dp)) }
+    }
+
+    if (confirmOverwrite) {
+        AlertDialog(
+            onDismissRequest = { confirmOverwrite = false },
+            title = { Text("覆蓋還原？") },
+            text = { Text("覆蓋還原會清空當前班次和排班（還原前服務器自動備份），確定？") },
+            confirmButton = {
+                TextButton(onClick = { confirmOverwrite = false; importCall("overwrite") }) {
+                    Text("確定覆蓋", color = LEAVE_RED)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOverwrite = false }) { Text("取消") }
+            }
+        )
     }
 }

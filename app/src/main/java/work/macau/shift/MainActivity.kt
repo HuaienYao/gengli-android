@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -29,6 +28,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -68,7 +68,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, SHIFTS, LEAVE_AL, LEAVE_SL, COMP, OT, SUMMARY, PREDICT, SETTINGS, STATS, SEARCH }
+enum class Screen { HOME, SHIFTS, LEAVE_AL, LEAVE_SL, COMP, OT, SUMMARY, PREDICT, SETTINGS, STATS, SEARCH,
+    THEMES, IMPORT, HOLIDAY_IMPORT, BACKUP }
 
 class AppState {
     var loggedIn by mutableStateOf(Store.token.isNotEmpty())
@@ -81,6 +82,9 @@ class AppState {
     var month by mutableStateOf(YearMonth.from(todayMacau()))
     var days by mutableStateOf<Map<String, DayEntry>>(emptyMap())
     var holidays by mutableStateOf<Map<String, JsonObject>>(emptyMap())
+    // 日曆頭尾上下月格子（淡色顯示，不可點）
+    var adjacentDays by mutableStateOf<Map<String, DayEntry>>(emptyMap())
+    var adjacentHolidays by mutableStateOf<Map<String, JsonObject>>(emptyMap())
     var warnings by mutableStateOf<JsonObject?>(null)
     var offline by mutableStateOf(false)
     var loading by mutableStateOf(false)
@@ -104,10 +108,24 @@ fun AppRoot() {
 
     suspend fun loadMonth(m: YearMonth) {
         val (roster, cached) = Api.getCached("/api/roster?month=$m")
+        // 上/下月數據供日曆頭尾格子淡色顯示；取不到（離線無緩存）就留空，不拖垮本月
+        val adjDays = mutableMapOf<String, DayEntry>()
+        val adjHolidays = mutableMapOf<String, JsonObject>()
+        for (mm in listOf(m.minusMonths(1), m.plusMonths(1))) {
+            runCatching {
+                val r = Api.getCached("/api/roster?month=$mm").first
+                r.a("days").objects()
+                    .mapNotNull { runCatching { DayEntry.from(it) }.getOrNull() }
+                    .forEach { adjDays[it.date] = it }
+                r.a("holidays").objects().forEach { adjHolidays[it.s("date")] = it }
+            }
+        }
         if (m == st.month) {
             st.days = roster.a("days").objects()
                 .mapNotNull { runCatching { DayEntry.from(it) }.getOrNull() }.associateBy { it.date }
             st.holidays = roster.a("holidays").objects().associateBy { it.s("date") }
+            st.adjacentDays = adjDays
+            st.adjacentHolidays = adjHolidays
             st.offline = cached
         }
         runCatching { st.warnings = Api.getCached("/api/warnings?month=$m").first }
@@ -514,8 +532,10 @@ fun CalendarGrid(st: AppState, onTap: (LocalDate) -> Unit) {
                 for (col in 0 until 7) {
                     val date = gridStart.plusDays((row * 7 + col).toLong())
                     val inMonth = YearMonth.from(date) == st.month
-                    if (!inMonth) Box(Modifier.weight(1f).height(cellH)) // 上下月留空，不顯示日期/班次
-                    else DayCell(st, date, true, inWarnWeek(date), cellH, Modifier.weight(1f)) { onTap(date) }
+                    // 上下月格子淡色顯示日期+班次（DayCell 內 alpha 0.45），不可點
+                    DayCell(st, date, inMonth, inMonth && inWarnWeek(date), cellH, Modifier.weight(1f)) {
+                        if (inMonth) onTap(date)
+                    }
                 }
             }
         }
@@ -526,8 +546,8 @@ fun CalendarGrid(st: AppState, onTap: (LocalDate) -> Unit) {
 fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
             height: androidx.compose.ui.unit.Dp, mod: Modifier, onTap: () -> Unit) {
     val t = LocalTheme.current
-    val e = st.days[date.toString()]
-    val hol = st.holidays[date.toString()]
+    val e = if (inMonth) st.days[date.toString()] else st.adjacentDays[date.toString()]
+    val hol = if (inMonth) st.holidays[date.toString()] else st.adjacentHolidays[date.toString()]
     val isToday = date == todayMacau()
     val bg = when {
         warn -> t.warnBg
@@ -535,29 +555,25 @@ fun DayCell(st: AppState, date: LocalDate, inMonth: Boolean, warn: Boolean,
         else -> t.surface
     }
     Column(
-        mod.height(height).clip(RoundedCornerShape(10.dp)).background(bg)
+        mod.height(height).alpha(if (inMonth) 1f else 0.45f)
+            .clip(RoundedCornerShape(10.dp)).background(bg)
             .border(
-                if (isToday) 3.dp else 1.dp,
-                if (isToday) t.accent else if (warn) OT_ORANGE else t.border,
+                if (isToday && inMonth) 3.dp else 1.dp,
+                if (isToday && inMonth) t.accent else if (warn) OT_ORANGE else t.border,
                 RoundedCornerShape(10.dp)
             )
-            .clickable { onTap() }.padding(horizontal = 3.dp, vertical = 4.dp)
+            .clickable(enabled = inMonth) { onTap() }.padding(horizontal = 3.dp, vertical = 4.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (isToday) {
-                Box(Modifier.clip(CircleShape).background(t.accent).padding(horizontal = 5.dp, vertical = 1.dp)) {
-                    Text("${date.dayOfMonth}", color = t.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                }
-            } else {
-                Text("${date.dayOfMonth}", fontSize = 12.sp,
-                    color = when {
-                        !inMonth -> t.muted.copy(alpha = 0.45f)
-                        date.dayOfWeek.value == 7 -> LEAVE_RED
-                        else -> t.muted
-                    })
-                Text(WEEK[date.dayOfWeek.value % 7], fontSize = 9.sp, color = t.muted.copy(alpha = 0.8f),
-                    modifier = Modifier.padding(start = 2.dp))
-            }
+        // 當日格與其他日期同樣式（日期數字+星期），只靠上方 3dp accent 邊框高亮
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("${date.dayOfMonth}", fontSize = 12.sp,
+                color = when {
+                    !inMonth -> t.muted.copy(alpha = 0.45f)
+                    date.dayOfWeek.value == 7 -> LEAVE_RED
+                    else -> t.muted
+                })
+            Spacer(Modifier.weight(1f))
+            Text(WEEK[date.dayOfWeek.value % 7], fontSize = 9.sp, color = t.muted.copy(alpha = 0.55f))
         }
         Spacer(Modifier.height(5.dp))
         if (e != null && e.displayLabel.isNotEmpty()) {

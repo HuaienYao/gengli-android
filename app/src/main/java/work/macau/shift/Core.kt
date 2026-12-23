@@ -174,6 +174,26 @@ object Store {
     var clockOutAfter: Int
         get() = getI("clockOutAfter", 1)
         set(v) = putI("clockOutAfter", v)
+    /** 多提前時間（小時，逗號分隔如 "24,1"）；未設定時遷移舊 notifyLeadHours */
+    var notifyLeadHoursList: String
+        get() = getS("notifyLeadHoursList", "")
+            .ifEmpty { getI("notifyLeadHours", 24).toString() }
+        set(v) = putS("notifyLeadHoursList", v)
+    /** 解析提前小時列表：0–168、去重、最多 8 個；全無效時回退 [24] */
+    fun leadHours(): List<Int> {
+        val parsed = notifyLeadHoursList.split(Regex("[,，\\s]+"))
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it in 0..168 }.distinct().take(8)
+        return parsed.ifEmpty { listOf(24) }
+    }
+    /** 下班提醒時機："before"=下班前 / "after"=下班後（默認） */
+    var clockOutMode: String
+        get() = getS("clockOutMode", "after").let { if (it == "before") "before" else "after" }
+        set(v) = putS("clockOutMode", if (v == "before") "before" else "after")
+    /** 下班前/後分鐘數；未設定時遷移舊 clockOutAfter */
+    var clockOutMinutes: Int
+        get() = getI("clockOutMinutes", -1).let { if (it >= 0) it else getI("clockOutAfter", 1) }
+        set(v) = putI("clockOutMinutes", v)
 
     fun cachePut(key: String, json: String) {
         runCatching { File(cacheDir, key.replace(Regex("[^A-Za-z0-9_.-]"), "_")).writeText(json) }
@@ -203,12 +223,14 @@ object Store {
 }
 
 object Api {
-    suspend fun call(method: String, path: String, body: JsonObject? = null, auth: Boolean = true): JsonObject =
+    /** timeoutMs 為讀超時（導入識別需加長，如 120_000）；連接超時固定上限 12s */
+    suspend fun call(method: String, path: String, body: JsonObject? = null, auth: Boolean = true,
+                     timeoutMs: Int = 20000): JsonObject =
         withContext(Dispatchers.IO) {
             val conn = try {
                 (URL(Store.server + path).openConnection() as HttpURLConnection).apply {
                     requestMethod = method
-                    connectTimeout = 12000; readTimeout = 20000
+                    connectTimeout = minOf(12000, timeoutMs); readTimeout = timeoutMs
                     setRequestProperty("Content-Type", "application/json")
                     if (auth && Store.token.isNotEmpty())
                         setRequestProperty("Authorization", "Bearer ${Store.token}")
@@ -228,6 +250,40 @@ object Api {
             val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrElse { JsonObject() }
             if (code !in 200..299) throw ApiException(code, json.s("error", "請求失敗（$code）"))
             json
+        }
+
+    /** POST 下載文件流（如備份 ZIP）：返回 (bytes, Content-Disposition 文件名)；
+     *  錯誤響應仍是 JSON {error}，原文拋 ApiException */
+    suspend fun download(path: String, body: JsonObject, timeoutMs: Int = 60000): Pair<ByteArray, String> =
+        withContext(Dispatchers.IO) {
+            val conn = try {
+                (URL(Store.server + path).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 12000; readTimeout = timeoutMs
+                    setRequestProperty("Content-Type", "application/json")
+                    if (Store.token.isNotEmpty())
+                        setRequestProperty("Authorization", "Bearer ${Store.token}")
+                    doOutput = true
+                    outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                }
+            } catch (e: Exception) { throw OfflineException() }
+            val code: Int
+            try { code = conn.responseCode } catch (e: Exception) { throw OfflineException() }
+            if (code !in 200..299) {
+                val text = runCatching {
+                    conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+                }.getOrDefault("")
+                val json = runCatching { JsonParser.parseString(text).asJsonObject }
+                    .getOrElse { JsonObject() }
+                throw ApiException(code, json.s("error", "請求失敗（$code）"))
+            }
+            val bytes = try {
+                conn.inputStream.use { it.readBytes() }
+            } catch (e: Exception) { throw OfflineException() }
+            val cd = conn.getHeaderField("Content-Disposition") ?: ""
+            val name = Regex("filename=([^;]+)").find(cd)?.groupValues?.get(1)
+                ?.trim()?.trim('"')?.substringAfterLast('/')?.substringAfterLast('\\') ?: ""
+            bytes to name
         }
 
     /** GET 帶緩存：成功寫緩存，離線讀緩存（返回 pair 第二值=true 表示緩存） */

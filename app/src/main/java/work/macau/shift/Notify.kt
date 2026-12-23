@@ -110,14 +110,23 @@ object Notify {
             if (!endDT.isAfter(startDT)) endDT = endDT.plusDays(1)
             val jobs = mutableListOf<Pair<LocalDateTime, Pair<String, String>>>()
             if (Store.notifyShift) {
-                jobs.add(startDT.minusHours(Store.notifyLeadHours.toLong()) to
-                    ("班次提醒" to "${date.monthValue}月${date.dayOfMonth}日 ${e.effStart}–${e.effEnd} 上班（${e.displayLabel}），還有約${Store.notifyLeadHours}小時"))
+                // 多提前時間逐個排（如 24,1 = 提前24小時、1小時各一次）
+                for (h in Store.leadHours()) {
+                    jobs.add(startDT.minusHours(h.toLong()) to
+                        ("班次提醒" to "${date.monthValue}月${date.dayOfMonth}日 ${e.effStart}–${e.effEnd} 上班（${e.displayLabel}）" +
+                            if (h == 0) "，即將開始" else "，還有約${h}小時"))
+                }
             }
             if (Store.notifyClock) {
                 if (e.actualStart.isEmpty()) jobs.add(startDT.minusMinutes(Store.clockInAdvance.toLong()) to
                     ("打卡提醒" to "${e.effStart} 上班（${e.displayLabel}），記得打卡"))
-                if (e.actualEnd.isEmpty()) jobs.add(endDT.plusMinutes(Store.clockOutAfter.toLong()) to
-                    ("打卡提醒" to "${e.effEnd} 下班（${e.displayLabel}），記得打卡下班"))
+                if (e.actualEnd.isEmpty()) {
+                    val mins = Store.clockOutMinutes.toLong()
+                    if (Store.clockOutMode == "before") jobs.add(endDT.minusMinutes(mins) to
+                        ("打卡提醒" to "${e.effEnd} 下班（${e.displayLabel}），記得準備打卡下班"))
+                    else jobs.add(endDT.plusMinutes(mins) to
+                        ("打卡提醒" to "${e.effEnd} 下班（${e.displayLabel}），記得打卡下班"))
+                }
             }
             for ((whenDT, msg) in jobs) {
                 if (!whenDT.isAfter(now) || code >= 1400) continue
@@ -137,6 +146,28 @@ object Notify {
                 }
                 code++
             }
+        }
+    }
+
+    /** 立即發一條測試通知（設置頁驗證權限/渠道）；失敗不拋 */
+    fun test(ctx: Context) {
+        runCatching {
+            Store.init(ctx)
+            ensureChannel(ctx)
+            val pi = PendingIntent.getActivity(
+                ctx, 0, Intent(ctx, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle("更曆測試通知")
+                .setContentText("通知正常，班次與打卡提醒會按設置發送")
+                .setStyle(NotificationCompat.BigTextStyle()
+                    .bigText("通知正常，班次與打卡提醒會按設置發送"))
+                .setContentIntent(pi).setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+            ctx.getSystemService(NotificationManager::class.java)?.notify(999, n)
         }
     }
 }
