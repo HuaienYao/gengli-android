@@ -27,7 +27,14 @@ fun fmtHours(min: Int): String {
 }
 
 fun JsonObject.s(k: String, def: String = ""): String =
-    if (has(k) && !get(k).isJsonNull) get(k).asString else def
+    if (has(k) && !get(k).isJsonNull && get(k).isJsonPrimitive)
+        runCatching { get(k).asString }.getOrDefault(def) else def
+/** 安全取物件陣列：非物件元素跳過，永不拋 */
+fun JsonArray.objects(): List<JsonObject> =
+    mapNotNull { runCatching { it.asJsonObject }.getOrNull() }
+/** 安全取字串陣列 */
+fun JsonArray.strings(): List<String> =
+    mapNotNull { if (it.isJsonPrimitive) runCatching { it.asString }.getOrNull() else null }
 fun JsonObject.d(k: String, def: Double = 0.0): Double =
     if (has(k) && !get(k).isJsonNull) runCatching { get(k).asDouble }.getOrDefault(def) else def
 fun JsonObject.i(k: String, def: Int = 0): Int = d(k, def.toDouble()).toInt()
@@ -89,49 +96,84 @@ class ApiException(val code: Int, msg: String) : Exception(msg)
 class OfflineException : Exception("網絡不可用")
 
 object Store {
+    // 防閃退：EncryptedSharedPreferences 在部分 OEM(ColorOS 等)/Android15 上
+    // 建立或解密可拋 GeneralSecurityException/AEADBadTag；舊版只有 init 包了
+    // runCatching，之後每次 get/put 裸奔，登錄後寫 theme/displaySize、讀 token
+    // 任一拋錯即閃退。現：init 只做一次+探針驗證，失敗刪損壞檔降級明文；
+    // 所有讀寫 runCatching + 記憶體鏡像，prefs 全壞也能完成本次登錄會話。
     private lateinit var prefs: SharedPreferences
     private lateinit var cacheDir: File
+    @Volatile private var inited = false
+    private val mem = mutableMapOf<String, Any?>()
+
+    @Synchronized
     fun init(ctx: Context) {
-        cacheDir = File(ctx.filesDir, "cache").apply { mkdirs() }
+        if (inited) return
+        cacheDir = runCatching { File(ctx.filesDir, "cache").apply { mkdirs() } }
+            .getOrElse { ctx.cacheDir }
         prefs = runCatching {
             val key = MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
-            EncryptedSharedPreferences.create(
+            val esp = EncryptedSharedPreferences.create(
                 ctx, "gengli_secure", key,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
-        }.getOrElse { ctx.getSharedPreferences("gengli_plain", Context.MODE_PRIVATE) }
+            // 探針：寫+讀+讀既有 token，任一拋錯視為加密層損壞
+            esp.edit().putString("__probe", "1").apply()
+            check(esp.getString("__probe", null) == "1")
+            esp.getString("token", "")
+            esp
+        }.getOrElse {
+            runCatching { File(ctx.applicationInfo.dataDir, "shared_prefs/gengli_secure.xml").delete() }
+            ctx.getSharedPreferences("gengli_plain", Context.MODE_PRIVATE)
+        }
+        inited = true
+    }
+    private fun getS(k: String, def: String): String =
+        (mem[k] as? String) ?: runCatching { prefs.getString(k, def) }.getOrNull() ?: def
+    private fun putS(k: String, v: String) {
+        mem[k] = v; runCatching { prefs.edit().putString(k, v).apply() }
+    }
+    private fun getB(k: String, def: Boolean): Boolean =
+        (mem[k] as? Boolean) ?: runCatching { prefs.getBoolean(k, def) }.getOrDefault(def)
+    private fun putB(k: String, v: Boolean) {
+        mem[k] = v; runCatching { prefs.edit().putBoolean(k, v).apply() }
+    }
+    private fun getI(k: String, def: Int): Int =
+        (mem[k] as? Int) ?: runCatching { prefs.getInt(k, def) }.getOrDefault(def)
+    private fun putI(k: String, v: Int) {
+        mem[k] = v; runCatching { prefs.edit().putInt(k, v).apply() }
     }
     var server: String
-        get() = prefs.getString("server", "https://shift.macau.work")!!
-        set(v) = prefs.edit().putString("server", v.trimEnd('/')).apply()
+        get() = getS("server", "https://shift.macau.work")
+        set(v) = putS("server", v.trimEnd('/'))
     var token: String
-        get() = prefs.getString("token", "")!!
-        set(v) = prefs.edit().putString("token", v).apply()
+        get() = getS("token", "")
+        set(v) = putS("token", v)
     var username: String
-        get() = prefs.getString("username", "")!!
-        set(v) = prefs.edit().putString("username", v).apply()
+        get() = getS("username", "")
+        set(v) = putS("username", v)
     var themeId: String
-        get() = prefs.getString("theme", "mint")!!
-        set(v) = prefs.edit().putString("theme", v).apply()
+        get() = getS("theme", "mint")
+        set(v) = putS("theme", v)
     var displaySize: String
-        get() = prefs.getString("displaySize", "standard")!!
-        set(v) = prefs.edit().putString("displaySize", v).apply()
+        get() = getS("displaySize", "standard")
+        set(v) = putS("displaySize", v)
     var notifyShift: Boolean
-        get() = prefs.getBoolean("notifyShift", true)
-        set(v) = prefs.edit().putBoolean("notifyShift", v).apply()
+        get() = getB("notifyShift", true)
+        set(v) = putB("notifyShift", v)
     var notifyLeadHours: Int
-        get() = prefs.getInt("notifyLeadHours", 24)
-        set(v) = prefs.edit().putInt("notifyLeadHours", v).apply()
+        get() = getI("notifyLeadHours", 24)
+        set(v) = putI("notifyLeadHours", v)
     var notifyClock: Boolean
-        get() = prefs.getBoolean("notifyClock", false)
-        set(v) = prefs.edit().putBoolean("notifyClock", v).apply()
+        get() = getB("notifyClock", false)
+        set(v) = putB("notifyClock", v)
     var clockInAdvance: Int
-        get() = prefs.getInt("clockInAdvance", 10)
-        set(v) = prefs.edit().putInt("clockInAdvance", v).apply()
+        get() = getI("clockInAdvance", 10)
+        set(v) = putI("clockInAdvance", v)
     var clockOutAfter: Int
-        get() = prefs.getInt("clockOutAfter", 1)
-        set(v) = prefs.edit().putInt("clockOutAfter", v).apply()
+        get() = getI("clockOutAfter", 1)
+        set(v) = putI("clockOutAfter", v)
 
     fun cachePut(key: String, json: String) {
         runCatching { File(cacheDir, key.replace(Regex("[^A-Za-z0-9_.-]"), "_")).writeText(json) }
@@ -141,20 +183,22 @@ object Store {
 
     // 離線寫隊列：[{method,path,body}]
     fun queueAdd(method: String, path: String, body: String?) {
-        val arr = queueList().toMutableList()
-        arr.add(JsonObject().apply {
-            addProperty("method", method); addProperty("path", path)
-            if (body != null) addProperty("body", body)
-        })
-        prefs.edit().putString("queue", Gson().toJson(arr)).apply()
+        runCatching {
+            val arr = queueList().toMutableList()
+            arr.add(JsonObject().apply {
+                addProperty("method", method); addProperty("path", path)
+                if (body != null) addProperty("body", body)
+            })
+            putS("queue", Gson().toJson(arr))
+        }
     }
     fun queueList(): List<JsonObject> {
-        val raw = prefs.getString("queue", "[]")!!
+        val raw = getS("queue", "[]")
         return runCatching {
-            JsonParser.parseString(raw).asJsonArray.map { it.asJsonObject }
+            JsonParser.parseString(raw).asJsonArray.objects()
         }.getOrDefault(emptyList())
     }
-    fun queueClear() = prefs.edit().putString("queue", "[]").apply()
+    fun queueClear() = putS("queue", "[]")
     fun queueCount() = queueList().size
 }
 
@@ -194,7 +238,8 @@ object Api {
             r to false
         } catch (e: OfflineException) {
             val c = Store.cacheGet(path)
-            if (c != null) JsonParser.parseString(c).asJsonObject to true else throw e
+            val parsed = c?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
+            if (parsed != null) parsed to true else throw e
         }
     }
 
@@ -214,7 +259,7 @@ object Api {
         var ok = 0; var fail = 0
         for (it in items) {
             try {
-                val body = if (it.has("body")) JsonParser.parseString(it.s("body")).asJsonObject else null
+                val body = if (it.has("body")) runCatching { JsonParser.parseString(it.s("body")).asJsonObject }.getOrNull() else null
                 call(it.s("method"), it.s("path"), body); ok++
             } catch (e: OfflineException) {
                 return ok to -1 // 仍離線，保留隊列

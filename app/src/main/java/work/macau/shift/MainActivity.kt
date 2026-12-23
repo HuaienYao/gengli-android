@@ -47,7 +47,18 @@ import java.time.YearMonth
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Store.init(this)
+        // 崩潰留痕：寫 last-crash.txt 後交回系統（不吞崩潰，便於下次定位）
+        runCatching {
+            val prev = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { th, e ->
+                runCatching {
+                    java.io.File(filesDir, "last-crash.txt")
+                        .writeText(e.stackTraceToString())
+                }
+                prev?.uncaughtException(th, e)
+            }
+        }
+        runCatching { Store.init(this) }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -89,8 +100,9 @@ fun AppRoot() {
     suspend fun loadMonth(m: YearMonth) {
         val (roster, cached) = Api.getCached("/api/roster?month=$m")
         if (m == st.month) {
-            st.days = roster.a("days").map { DayEntry.from(it.asJsonObject) }.associateBy { it.date }
-            st.holidays = roster.a("holidays").map { it.asJsonObject }.associateBy { it.s("date") }
+            st.days = roster.a("days").objects()
+                .mapNotNull { runCatching { DayEntry.from(it) }.getOrNull() }.associateBy { it.date }
+            st.holidays = roster.a("holidays").objects().associateBy { it.s("date") }
             st.offline = cached
         }
         runCatching { st.warnings = Api.getCached("/api/warnings?month=$m").first }
@@ -105,27 +117,33 @@ fun AppRoot() {
             val s = st.settings
             if (s.s("theme").isNotEmpty()) { st.theme = themeById(s.s("theme")); Store.themeId = s.s("theme") }
             if (s.s("displaySize").isNotEmpty()) { st.displaySize = s.s("displaySize"); Store.displaySize = s.s("displaySize") }
-            st.shifts = Api.getCached("/api/shifts").first.a("shifts").map { Shift.from(it.asJsonObject) }
+            st.shifts = Api.getCached("/api/shifts").first.a("shifts").objects()
+                .mapNotNull { runCatching { Shift.from(it) }.getOrNull() }
             st.home = Api.getCached("/api/summary/home").first
             loadMonth(st.month)
             // 預載本月+下月供 widget/通知
             val cur = YearMonth.from(todayMacau())
             if (cur != st.month) runCatching { Api.getCached("/api/roster?month=$cur") }
             runCatching { Api.getCached("/api/roster?month=${cur.plusMonths(1)}") }
-            Notify.reschedule(ctx); ShiftWidget.refresh(ctx)
+            // 通知/小工具絕不能拖垮登錄：各自隔離
+            runCatching { Notify.reschedule(ctx) }
+            runCatching { ShiftWidget.refresh(ctx) }
         } catch (e: ApiException) {
             if (e.code == 401) { Store.token = ""; st.loggedIn = false } else toast(e.message ?: "載入失敗")
         } catch (e: OfflineException) {
             st.offline = true; toast("離線模式，顯示緩存數據")
             runCatching {
                 st.me = Api.getCached("/api/me").first
-                st.shifts = Api.getCached("/api/shifts").first.a("shifts").map { Shift.from(it.asJsonObject) }
+                st.shifts = Api.getCached("/api/shifts").first.a("shifts").objects()
+                    .mapNotNull { runCatching { Shift.from(it) }.getOrNull() }
                 st.home = Api.getCached("/api/summary/home").first
                 loadMonth(st.month)
             }
+        } catch (e: Exception) {
+            toast("載入出錯：${e.message ?: e.javaClass.simpleName}")
         } finally { st.loading = false }
     }
-    LaunchedEffect(st.loggedIn) { if (st.loggedIn) loadAll() }
+    LaunchedEffect(st.loggedIn) { if (st.loggedIn) runCatching { loadAll() } }
 
     GengLiTheme(st.theme) {
         Surface(Modifier.fillMaxSize(), color = st.theme.bg) {
@@ -198,6 +216,7 @@ fun LoginScreen(onDone: () -> Unit) {
                             if (isRegister) addProperty("email", email.trim())
                         }
                         val r = Api.call("POST", if (isRegister) "/api/auth/register" else "/api/auth/login", body, auth = false)
+                        if (r.s("token").isEmpty()) { error = "登錄失敗：服務器未返回憑證"; return@launch }
                         Store.token = r.s("token"); Store.username = username.trim()
                         onDone()
                     } catch (e: Exception) { error = e.message ?: "失敗" } finally { busy = false }
@@ -286,8 +305,8 @@ fun HomeScreen(st: AppState, onMonth: (YearMonth) -> Unit, onReload: () -> Unit,
                     if (st.brushMode) brushTap(date) else sheetDate = date
                 }
                 // 提醒條（日曆下方）
-                val lines = st.warnings?.a("lines")?.map { it.asString } ?: emptyList()
-                val over = st.warnings?.a("overLimit")?.map { it.asJsonObject } ?: emptyList()
+                val lines = st.warnings?.a("lines")?.strings() ?: emptyList()
+                val over = st.warnings?.a("overLimit")?.objects() ?: emptyList()
                 if (lines.isNotEmpty() || over.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Column(
@@ -338,8 +357,9 @@ fun TodayCard(st: AppState) {
     val t = LocalTheme.current
     val today = todayMacau()
     // 今日/明日可能不在當前瀏覽月，用緩存
-    val todayEntry = st.days[today.toString()] ?: cachedDay(today)
-    val tomorrowEntry = st.days[today.plusDays(1).toString()] ?: cachedDay(today.plusDays(1))
+    val todayEntry = st.days[today.toString()] ?: runCatching { cachedDay(today) }.getOrNull()
+    val tomorrowEntry = st.days[today.plusDays(1).toString()]
+        ?: runCatching { cachedDay(today.plusDays(1)) }.getOrNull()
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
             .background(Brush.horizontalGradient(listOf(t.cardA, t.cardB)))
@@ -436,7 +456,7 @@ fun CalendarGrid(st: AppState, onTap: (LocalDate) -> Unit) {
     val first = st.month.atDay(1)
     val startOffset = first.dayOfWeek.value % 7 // 週日起
     val gridStart = first.minusDays(startOffset.toLong())
-    val warnWeeks = st.warnings?.a("highlightWeeks")?.map { it.asJsonObject } ?: emptyList()
+    val warnWeeks = st.warnings?.a("highlightWeeks")?.objects() ?: emptyList()
     fun inWarnWeek(d: LocalDate) = warnWeeks.any {
         val s = runCatching { LocalDate.parse(it.s("start")) }.getOrNull()
         val e = runCatching { LocalDate.parse(it.s("end")) }.getOrNull()

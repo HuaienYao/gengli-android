@@ -23,8 +23,8 @@ fun cachedDay(date: LocalDate): DayEntry? {
     val month = date.toString().substring(0, 7)
     val raw = Store.cacheGet("/api/roster?month=$month") ?: return null
     return runCatching {
-        JsonParser.parseString(raw).asJsonObject.a("days")
-            .map { DayEntry.from(it.asJsonObject) }
+        JsonParser.parseString(raw).asJsonObject.a("days").objects()
+            .mapNotNull { runCatching { DayEntry.from(it) }.getOrNull() }
             .firstOrNull { it.date == date.toString() }
     }.getOrNull()
 }
@@ -37,6 +37,9 @@ fun daySummary(e: DayEntry?): String = when {
 
 class ShiftWidget : AppWidgetProvider() {
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        runCatching { onUpdateInner(ctx, mgr, ids) }
+    }
+    private fun onUpdateInner(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
         Store.init(ctx)
         val today = todayMacau()
         for (id in ids) {
@@ -54,6 +57,9 @@ class ShiftWidget : AppWidgetProvider() {
     }
     companion object {
         fun refresh(ctx: Context) {
+            runCatching { refreshInner(ctx) }
+        }
+        private fun refreshInner(ctx: Context) {
             val mgr = AppWidgetManager.getInstance(ctx)
             val ids = mgr.getAppWidgetIds(ComponentName(ctx, ShiftWidget::class.java))
             if (ids.isNotEmpty()) ShiftWidget().onUpdate(ctx, mgr, ids)
@@ -64,7 +70,10 @@ class ShiftWidget : AppWidgetProvider() {
 object Notify {
     private const val CHANNEL = "shift_reminders"
     fun ensureChannel(ctx: Context) {
-        val nm = ctx.getSystemService(NotificationManager::class.java)
+        runCatching { ensureChannelInner(ctx) }
+    }
+    private fun ensureChannelInner(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "班次與打卡提醒", NotificationManager.IMPORTANCE_HIGH)
         )
@@ -72,6 +81,10 @@ object Notify {
 
     /** 根據緩存未來 14 天排班重排全部本地提醒 */
     fun reschedule(ctx: Context) {
+        // 整體隔離：精確鬧鐘權限(ColorOS/Android14+ 默認拒)/AlarmManager 異常不許閃退
+        runCatching { rescheduleInner(ctx) }
+    }
+    private fun rescheduleInner(ctx: Context) {
         Store.init(ctx)
         ensureChannel(ctx)
         val am = ctx.getSystemService(AlarmManager::class.java)
@@ -117,7 +130,8 @@ object Notify {
                 )
                 val trigger = whenDT.atZone(MACAU).toInstant().toEpochMilli()
                 runCatching {
-                    if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms())
+                    if (Build.VERSION.SDK_INT < 31 ||
+                        runCatching { am.canScheduleExactAlarms() }.getOrDefault(false))
                         am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
                     else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
                 }
@@ -129,6 +143,9 @@ object Notify {
 
 class NotifyReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
+        runCatching { onReceiveInner(ctx, intent) }
+    }
+    private fun onReceiveInner(ctx: Context, intent: Intent) {
         Notify.ensureChannel(ctx)
         val pi = PendingIntent.getActivity(
             ctx, 0, Intent(ctx, MainActivity::class.java),
@@ -151,7 +168,7 @@ class NotifyReceiver : BroadcastReceiver() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        Notify.reschedule(ctx)
-        ShiftWidget.refresh(ctx)
+        runCatching { Notify.reschedule(ctx) }
+        runCatching { ShiftWidget.refresh(ctx) }
     }
 }
