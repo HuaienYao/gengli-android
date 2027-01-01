@@ -15,14 +15,38 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      # 固定簽名：倉庫內的 keystore.jks.enc 用單一 secret KEYSTORE_PASSWORD 解密，
+      # 避免每次 debug 簽名不同導致覆蓋安裝衝突（加密檔可公開，密碼只在 secrets）
+      - name: Decrypt signing keystore
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::KEYSTORE_PASSWORD secret 未設定，回退 debug 簽名（覆蓋安裝可能衝突）"
+            exit 0
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -in keystore.jks.enc \
+            -out "$RUNNER_TEMP/gengli-release.jks" -pass env:KEYSTORE_PASSWORD
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/gengli-release.jks" >> "$GITHUB_ENV"
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0 || (tail -n 80 build.log | while IFS= read -r l; do echo "::error::$l"; done; exit 1)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gengli-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: gengli
+          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set +e
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+          code=${PIPESTATUS[0]}
+          if [ $code -ne 0 ]; then
+            grep -E "^e: |error:|FAILED|What went wrong" -A 3 build.log | head -8 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit $code
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: build-log
           path: build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gengli-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
