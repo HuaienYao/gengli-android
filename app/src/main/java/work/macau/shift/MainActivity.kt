@@ -12,6 +12,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -236,7 +238,9 @@ fun AppRoot() {
     }
     LaunchedEffect(st.loggedIn) { if (st.loggedIn) runCatching { loadAll() } }
 
+    var splash by remember { mutableStateOf(true) }
     GengLiTheme(st.theme) {
+      Box(Modifier.fillMaxSize()) {
         Surface(Modifier.fillMaxSize(), color = st.theme.bg) {
           Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             if (!st.loggedIn) {
@@ -289,6 +293,12 @@ fun AppRoot() {
             }
           }
         }
+        // 啟動動畫覆蓋層：主界面在底層並行預載，不拖慢登錄；點擊跳過
+        AnimatedVisibility(visible = splash,
+            exit = fadeOut(tween(380)) + scaleOut(tween(380), targetScale = 1.06f)) {
+            SplashOverlay(st.theme) { splash = false }
+        }
+      }
     }
 }
 
