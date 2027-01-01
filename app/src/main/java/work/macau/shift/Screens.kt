@@ -34,7 +34,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1210,6 +1212,30 @@ suspend fun readImageBase64(ctx: android.content.Context, uri: Uri): Pair<String
         Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP) to "image/jpeg"
     }
 
+/** 本地 OCR 原文診斷面板：0 條目/失敗時顯示前幾行，可展開全文並複製 */
+@Composable
+fun OcrRawPanel(raw: String) {
+    val t = LocalTheme.current
+    val clipboard = LocalClipboardManager.current
+    var expanded by remember(raw) { mutableStateOf(false) }
+    val lines = raw.lines()
+    CardBox {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("OCR 原文（診斷用，共 ${lines.size} 行）", color = t.text,
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f))
+            TextButton(onClick = { clipboard.setText(AnnotatedString(raw)) }) { Text("複製") }
+            if (lines.size > 12) TextButton(onClick = { expanded = !expanded }) {
+                Text(if (expanded) "收起" else "展開全部")
+            }
+        }
+        Text((if (expanded) lines else lines.take(12)).joinToString("\n"),
+            color = t.muted, fontSize = 12.sp)
+        if (!expanded && lines.size > 12)
+            Text("…（還有 ${lines.size - 12} 行）", color = t.muted, fontSize = 12.sp)
+    }
+}
+
 class ImportRow(j: JsonObject) {
     var date by mutableStateOf(j.s("date"))
     var label by mutableStateOf(j.s("label"))
@@ -1224,6 +1250,7 @@ class ImportRow(j: JsonObject) {
     var endTime by mutableStateOf(j.s("endTime"))
     var action by mutableStateOf(j.s("action")) // unknown-leave: label/map/skip
     var mapTo by mutableStateOf(j.s("mapTo", "COMP").ifEmpty { "COMP" })
+    var conflict by mutableStateOf(j.b("conflict")) // 多圖同日期衝突（已保留後一張）
 }
 
 @Composable
@@ -1236,38 +1263,86 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
     var error by remember { mutableStateOf("") }
     var rows by remember { mutableStateOf<List<ImportRow>>(emptyList()) }
     var mode by remember { mutableStateOf("local") } // local=手機離線識別 / ai=服務器AI
+    var pickedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var rawText by remember { mutableStateOf("") } // 本地 OCR 原文（0 條目診斷）
+    var canAiRetry by remember { mutableStateOf(false) }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        busy = true; error = ""
-        status = if (mode == "local") "本地識別中…（圖片不離開手機）" else "AI 識別中…（約需十幾秒）"
+    fun runLocal(uris: List<Uri>) {
+        busy = true; error = ""; rawText = ""; canAiRetry = false
         scope.launch {
             try {
-                if (mode == "local") {
-                    val text = localOcrText(ctx, uri)
-                    rows = parseRosterLocal(text, st.shifts, st.month).map { ImportRow(it) }
-                    status = "本地識別出 ${rows.size} 天，請核對後確認保存"
-                    if (rows.isEmpty()) error =
-                        "本地沒識別出排班（月曆膠囊圖本地較弱），可切換上方「AI 識別」再選一次圖"
-                } else {
-                    val (b64, mime) = readImageBase64(ctx, uri)
-                    val r = Api.call("POST", "/api/import/screenshot", JsonObject().apply {
-                        addProperty("imageBase64", b64); addProperty("mime", mime)
-                        addProperty("month", st.month.toString())
-                    }, timeoutMs = 120_000)
-                    rows = r.a("items").objects().map { ImportRow(it) }
-                    status = "識別出 ${rows.size} 天，請核對後確認保存" +
-                        if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
-                    if (rows.isEmpty()) error = "沒識別出排班，請換一張更清晰的截圖"
+                val lists = mutableListOf<List<JsonObject>>()
+                val raws = mutableListOf<String>()
+                val notes = mutableListOf<String>()
+                val failures = mutableListOf<String>()
+                uris.forEachIndexed { i, uri ->
+                    status = "本地識別中：第 ${i + 1}/${uris.size} 張（圖片不離開手機）"
+                    try {
+                        val r = localOcrRoster(ctx, uri, st.shifts, st.month) { msg ->
+                            status = "第 ${i + 1}/${uris.size} 張：$msg"
+                        }
+                        lists += r.items
+                        if (r.rawText.isNotBlank())
+                            raws += "【第 ${i + 1} 張 OCR 原文】\n${r.rawText}"
+                        if (r.note.isNotEmpty()) notes += "第 ${i + 1} 張：${r.note}"
+                    } catch (e: Exception) {
+                        failures += "第 ${i + 1} 張：${describeOcrError(e)}"
+                    }
+                }
+                rows = mergeImportItems(lists).map { ImportRow(it) }
+                rawText = raws.joinToString("\n\n")
+                status = "本地識別出 ${rows.size} 天，請核對後確認保存" +
+                    if (rows.any { it.conflict }) "；有日期衝突，已保留後一張並標註" else ""
+                val problems = failures + notes
+                if (rows.isEmpty() || failures.isNotEmpty()) {
+                    error = problems.joinToString("\n").ifEmpty { "本地沒識別出排班" }
+                    canAiRetry = true
                 }
             } catch (e: Exception) {
-                error = (e.message ?: "識別失敗") +
-                    if (mode == "local") "；可切換「AI 識別」再試" else ""
-                status = ""
+                error = describeOcrError(e); status = ""; canAiRetry = true
             } finally { busy = false }
         }
     }
 
+    fun runAi(uris: List<Uri>) {
+        busy = true; error = ""; canAiRetry = false
+        scope.launch {
+            try {
+                val lists = mutableListOf<List<JsonObject>>()
+                val failures = mutableListOf<String>()
+                var fallbackNote = ""
+                uris.forEachIndexed { i, uri ->
+                    status = "AI 識別中：第 ${i + 1}/${uris.size} 張（約需十幾秒）"
+                    try {
+                        val (b64, mime) = readImageBase64(ctx, uri)
+                        val r = Api.call("POST", "/api/import/screenshot", JsonObject().apply {
+                            addProperty("imageBase64", b64); addProperty("mime", mime)
+                            addProperty("month", st.month.toString())
+                        }, timeoutMs = 120_000)
+                        lists += r.a("items").objects()
+                        if (r.b("fallback")) fallbackNote = "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）"
+                    } catch (e: Exception) {
+                        failures += "第 ${i + 1} 張：${describeOcrError(e)}"
+                    }
+                }
+                rows = mergeImportItems(lists).map { ImportRow(it) }
+                status = "識別出 ${rows.size} 天，請核對後確認保存" + fallbackNote +
+                    if (rows.any { it.conflict }) "；有日期衝突，已保留後一張並標註" else ""
+                if (rows.isEmpty() || failures.isNotEmpty())
+                    error = failures.joinToString("\n")
+                        .ifEmpty { "沒識別出排班，請換一張更清晰的截圖" }
+            } catch (e: Exception) {
+                error = describeOcrError(e); status = ""
+            } finally { busy = false }
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        pickedUris = uris
+        if (mode == "local") runLocal(uris) else runAi(uris)
+    }
     fun confirm() {
         val items = rows
         if (items.isEmpty()) { toast("先選截圖識別"); return }
@@ -1276,6 +1351,10 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
                 runCatching { LocalDate.parse(it.date) }.isFailure
         }
         if (badDate != null) { error = "日期格式錯誤：${badDate.date}（須 YYYY-MM-DD）"; return }
+        val dupDates = items.groupBy { it.date }.filter { it.value.size > 1 }.keys
+        if (dupDates.isNotEmpty()) {
+            error = "有重複日期：${dupDates.joinToString("、")}，請刪除或改日期後再保存"; return
+        }
         val unhandled = items.filter { it.match == "unknown-leave" && it.action.isEmpty() }
         if (unhandled.isNotEmpty()) {
             error = "有 ${unhandled.size} 天是未知假期代碼（" +
@@ -1361,7 +1440,7 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
     LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             CardBox {
-                Text("從相冊選排班截圖（更紙週列表 / MyDuty 月曆），識別後逐行核對再保存。本地識別在手機離線完成、免 API；月曆膠囊圖建議用 AI。",
+                Text("從相冊選排班截圖（可多選；更紙週列表 / MyDuty 月曆 / 寬圖拼圖），逐張識別合併後逐行核對再保存。本地識別在手機離線完成、免 API，含月曆膠囊逐格識別。",
                     color = t.muted, fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1377,14 +1456,23 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
                         .onFailure { error = "打不開相冊：${it.message ?: ""}" } },
                     enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(12.dp)) {
-                    Text(if (busy) "處理中…" else "📷 從相冊選截圖")
+                    Text(if (busy) "處理中…" else "📷 從相冊選截圖（可多選）")
                 }
                 if (status.isNotEmpty()) Text(status, color = t.text, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 8.dp))
                 if (error.isNotEmpty()) Text(error, color = LEAVE_RED, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 8.dp))
+                if (canAiRetry && pickedUris.isNotEmpty() && !busy) {
+                    Spacer(Modifier.height(10.dp))
+                    Button(onClick = { mode = "ai"; runAi(pickedUris) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(12.dp)) {
+                        Text("🤖 一鍵轉 AI 識別（同一批 ${pickedUris.size} 張圖，不用重選）")
+                    }
+                }
             }
         }
+        if (rawText.isNotEmpty()) item { OcrRawPanel(rawText) }
         items(rows) { row ->
             CardBox {
                 Row(verticalAlignment = Alignment.CenterVertically,
@@ -1405,6 +1493,8 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
                         if (row.leaveDesc.isNotEmpty()) "（${row.leaveDesc}）" else ""
                     else -> "＋ 新班次（保存時自動創建）"
                 }, color = if (row.match == "unknown-leave") LEAVE_RED else t.muted, fontSize = 12.sp)
+                if (row.conflict) Text("⚠ 與另一張圖同日期衝突，已保留後一張，請核對",
+                    color = LEAVE_RED, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 if (row.match == "new") {
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1442,6 +1532,15 @@ fun ImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, toast: 
                 }
             }
         }
+        item {
+            OutlinedButton(onClick = {
+                rows = rows + ImportRow(JsonObject().apply {
+                    addProperty("date", st.month.atDay(1).toString())
+                    addProperty("label", ""); addProperty("match", "new")
+                })
+            }, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)) { Text("＋ 手動加一行") }
+        }
         if (rows.isNotEmpty()) item {
             Button(onClick = { confirm() }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(12.dp)) {
@@ -1458,6 +1557,7 @@ class HolidayRow(j: JsonObject) {
     var kind by mutableStateOf(j.s("kind", "BANK").ifEmpty { "BANK" })
     val suspect: Boolean = j.b("suspect")
     val reason: String = j.s("reason")
+    var conflict by mutableStateOf(j.b("conflict")) // 多圖同日期衝突（已保留後一張）
 }
 
 @Composable
@@ -1470,38 +1570,85 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
     var error by remember { mutableStateOf("") }
     var rows by remember { mutableStateOf<List<HolidayRow>>(emptyList()) }
     var mode by remember { mutableStateOf("local") } // local=手機離線識別 / ai=服務器AI
+    var pickedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var rawText by remember { mutableStateOf("") }
+    var canAiRetry by remember { mutableStateOf(false) }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        busy = true; error = ""
-        status = if (mode == "local") "本地識別中…（圖片不離開手機）" else "AI 識別中…（約需十幾秒）"
+    fun runLocal(uris: List<Uri>) {
+        busy = true; error = ""; rawText = ""; canAiRetry = false
         scope.launch {
             try {
-                if (mode == "local") {
-                    val text = localOcrText(ctx, uri)
-                    rows = parseHolidaysLocal(text, st.month.year).map { HolidayRow(it) }
-                    status = "本地識別出 ${rows.size} 天假期，請核對後確認保存"
-                    if (rows.isEmpty()) error =
-                        "本地沒識別出假期表，可切換上方「AI 識別」再選一次圖"
-                } else {
-                    val (b64, mime) = readImageBase64(ctx, uri)
-                    val r = Api.call("POST", "/api/my-holidays/import-ai", JsonObject().apply {
-                        addProperty("imageBase64", b64); addProperty("mime", mime)
-                    }, timeoutMs = 120_000)
-                    rows = r.a("items").objects().map { HolidayRow(it) }
-                        .sortedBy { it.date }
-                    status = "識別出 ${rows.size} 天假期，請核對後確認保存" +
-                        if (r.b("fallback")) "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）" else ""
-                    if (rows.isEmpty()) error = "沒識別出假期表，請換一張更清晰的圖片"
+                val lists = mutableListOf<List<JsonObject>>()
+                val raws = mutableListOf<String>()
+                val notes = mutableListOf<String>()
+                val failures = mutableListOf<String>()
+                uris.forEachIndexed { i, uri ->
+                    status = "本地識別中：第 ${i + 1}/${uris.size} 張（圖片不離開手機）"
+                    try {
+                        val r = localOcrHolidays(ctx, uri, st.month.year) { msg ->
+                            status = "第 ${i + 1}/${uris.size} 張：$msg"
+                        }
+                        lists += r.items
+                        if (r.rawText.isNotBlank())
+                            raws += "【第 ${i + 1} 張 OCR 原文】\n${r.rawText}"
+                        if (r.note.isNotEmpty()) notes += "第 ${i + 1} 張：${r.note}"
+                    } catch (e: Exception) {
+                        failures += "第 ${i + 1} 張：${describeOcrError(e)}"
+                    }
+                }
+                rows = mergeHolidayItems(lists).map { HolidayRow(it) }
+                rawText = raws.joinToString("\n\n")
+                status = "本地識別出 ${rows.size} 天假期，請核對後確認保存" +
+                    if (rows.any { it.conflict }) "；有日期衝突，已保留後一張並標註" else ""
+                val problems = failures + notes
+                if (rows.isEmpty() || failures.isNotEmpty()) {
+                    error = problems.joinToString("\n").ifEmpty { "本地沒識別出假期表" }
+                    canAiRetry = true
                 }
             } catch (e: Exception) {
-                error = (e.message ?: "識別失敗") +
-                    if (mode == "local") "；可切換「AI 識別」再試" else ""
-                status = ""
+                error = describeOcrError(e); status = ""; canAiRetry = true
             } finally { busy = false }
         }
     }
 
+    fun runAi(uris: List<Uri>) {
+        busy = true; error = ""; canAiRetry = false
+        scope.launch {
+            try {
+                val lists = mutableListOf<List<JsonObject>>()
+                val failures = mutableListOf<String>()
+                var fallbackNote = ""
+                uris.forEachIndexed { i, uri ->
+                    status = "AI 識別中：第 ${i + 1}/${uris.size} 張（約需十幾秒）"
+                    try {
+                        val (b64, mime) = readImageBase64(ctx, uri)
+                        val r = Api.call("POST", "/api/my-holidays/import-ai", JsonObject().apply {
+                            addProperty("imageBase64", b64); addProperty("mime", mime)
+                        }, timeoutMs = 120_000)
+                        lists += r.a("items").objects()
+                        if (r.b("fallback")) fallbackNote = "（主模型繁忙，已自動改用 ${r.s("modelUsed")}）"
+                    } catch (e: Exception) {
+                        failures += "第 ${i + 1} 張：${describeOcrError(e)}"
+                    }
+                }
+                rows = mergeHolidayItems(lists).map { HolidayRow(it) }
+                status = "識別出 ${rows.size} 天假期，請核對後確認保存" + fallbackNote +
+                    if (rows.any { it.conflict }) "；有日期衝突，已保留後一張並標註" else ""
+                if (rows.isEmpty() || failures.isNotEmpty())
+                    error = failures.joinToString("\n")
+                        .ifEmpty { "沒識別出假期表，請換一張更清晰的圖片" }
+            } catch (e: Exception) {
+                error = describeOcrError(e); status = ""
+            } finally { busy = false }
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        pickedUris = uris
+        if (mode == "local") runLocal(uris) else runAi(uris)
+    }
     fun confirm() {
         val items = rows
         if (items.isEmpty()) { toast("先選假期表圖片識別"); return }
@@ -1510,6 +1657,10 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
                 runCatching { LocalDate.parse(it.date) }.isFailure || it.name.isBlank()
         }
         if (bad != null) { error = "有行日期格式錯誤或名稱為空：${bad.date} ${bad.name}"; return }
+        val dupDates = items.groupBy { it.date }.filter { it.value.size > 1 }.keys
+        if (dupDates.isNotEmpty()) {
+            error = "有重複日期：${dupDates.joinToString("、")}，請刪除或改日期後再保存"; return
+        }
         busy = true; error = ""
         scope.launch {
             try {
@@ -1537,7 +1688,7 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
     LazyColumn(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             CardBox {
-                Text("從相冊選公司假期表圖片，識別後逐行核對再保存到你的個人假期表（只影響你的賬號）。本地識別在手機離線完成、免 API。",
+                Text("從相冊選公司假期表圖片（可多選），逐張識別合併後逐行核對再保存到你的個人假期表（只影響你的賬號）。本地識別在手機離線完成、免 API。",
                     color = t.muted, fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1554,14 +1705,23 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
                         .onFailure { error = "打不開相冊：${it.message ?: ""}" } },
                     enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(12.dp)) {
-                    Text(if (busy) "處理中…" else "🗓 從相冊選假期表")
+                    Text(if (busy) "處理中…" else "🗓 從相冊選假期表（可多選）")
                 }
                 if (status.isNotEmpty()) Text(status, color = t.text, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 8.dp))
                 if (error.isNotEmpty()) Text(error, color = LEAVE_RED, fontSize = 13.sp,
                     modifier = Modifier.padding(top = 8.dp))
+                if (canAiRetry && pickedUris.isNotEmpty() && !busy) {
+                    Spacer(Modifier.height(10.dp))
+                    Button(onClick = { mode = "ai"; runAi(pickedUris) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(12.dp)) {
+                        Text("🤖 一鍵轉 AI 識別（同一批 ${pickedUris.size} 張圖，不用重選）")
+                    }
+                }
             }
         }
+        if (rawText.isNotEmpty()) item { OcrRawPanel(rawText) }
         items(rows) { row ->
             CardBox {
                 Row(verticalAlignment = Alignment.CenterVertically,
@@ -1584,7 +1744,19 @@ fun HolidayImportScreen(st: AppState, onReload: () -> Unit, goHome: () -> Unit, 
                 }
                 if (row.suspect) Text("⚠ ${row.reason.ifEmpty { "星期與日期不符，請核對" }}",
                     color = LEAVE_RED, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                if (row.conflict) Text("⚠ 與另一張圖同日期衝突，已保留後一張，請核對",
+                    color = LEAVE_RED, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 4.dp))
             }
+        }
+        item {
+            OutlinedButton(onClick = {
+                rows = rows + HolidayRow(JsonObject().apply {
+                    addProperty("date", st.month.atDay(1).toString())
+                    addProperty("name", ""); addProperty("kind", "BANK")
+                })
+            }, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)) { Text("＋ 手動加一行") }
         }
         if (rows.isNotEmpty()) item {
             val years = rows.map { it.date.take(4) }.distinct().joinToString("、")
