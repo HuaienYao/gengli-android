@@ -1,3 +1,4 @@
+import java.util.Base64
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -28,7 +29,7 @@ android {
                 b64 != null -> {
                     val f = layout.buildDirectory.file("signing/gengli-release.jks").get().asFile
                     f.parentFile.mkdirs()
-                    f.writeBytes(java.util.Base64.getMimeDecoder().decode(b64))
+                    f.writeBytes(Base64.getMimeDecoder().decode(b64))
                     f
                 }
                 else -> null
